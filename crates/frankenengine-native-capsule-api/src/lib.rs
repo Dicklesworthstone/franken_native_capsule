@@ -420,118 +420,10 @@ impl UnsignedFixedProbeRcoV0 {
     /// Returns a typed contract error when schema, section, relocation, or
     /// entrypoint bounds are invalid.
     pub fn validate_bounds(&self) -> Result<(), ContractError> {
-        if self.schema_version != FIXED_RCO_SCHEMA_V0 {
-            return Err(ContractError::UnsupportedSchema(self.schema_version));
-        }
-        if self.plan_sha256 == Hash32::default()
-            || self.compiler_sha256 == Hash32::default()
-            || self.transcript_sha256 == Hash32::default()
-        {
-            return Err(ContractError::InvalidRco(
-                "RCO identity hashes must be nonzero",
-            ));
-        }
-        if self.code.is_empty() || self.code.len() > MAX_RCO_CODE_BYTES {
-            return Err(ContractError::InvalidRco("code length is out of bounds"));
-        }
-        if self.rodata.len() > MAX_RCO_RODATA_BYTES {
-            return Err(ContractError::InvalidRco("rodata length is out of bounds"));
-        }
-        if self.relocations.len() > MAX_RCO_RELOCATIONS {
-            return Err(ContractError::InvalidRco("too many relocations"));
-        }
-        if self.entrypoints.is_empty() || self.entrypoints.len() > MAX_RCO_ENTRYPOINTS {
-            return Err(ContractError::InvalidRco(
-                "entrypoint count is out of bounds",
-            ));
-        }
-        let mut entrypoint_names = BTreeSet::new();
-        for entrypoint in &self.entrypoints {
-            if entrypoint.name.is_empty() || entrypoint.name.len() > 128 {
-                return Err(ContractError::InvalidRco("invalid entrypoint name"));
-            }
-            if !entrypoint_names.insert(entrypoint.name.as_str()) {
-                return Err(ContractError::InvalidRco("duplicate entrypoint name"));
-            }
-            let offset = usize::try_from(entrypoint.code_offset)
-                .map_err(|_| ContractError::InvalidRco("entrypoint offset overflow"))?;
-            if offset >= self.code.len() {
-                return Err(ContractError::InvalidRco("entrypoint is outside code"));
-            }
-        }
-
-        let mut relocation_offsets = BTreeSet::new();
-        for relocation in &self.relocations {
-            let offset = usize::try_from(relocation.code_offset)
-                .map_err(|_| ContractError::InvalidRco("relocation offset overflow"))?;
-            let width = match relocation.kind {
-                RelocationKind::PcRelative32 => 4,
-                RelocationKind::Absolute64 => 8,
-            };
-            if offset
-                .checked_add(width)
-                .is_none_or(|end| end > self.code.len())
-                || !relocation_offsets.insert(offset)
-            {
-                return Err(ContractError::InvalidRco(
-                    "relocation is duplicate or outside code",
-                ));
-            }
-            let target_is_valid = match &relocation.target {
-                RelocationTarget::CodeOffset(target) => {
-                    usize::try_from(*target).is_ok_and(|target| target < self.code.len())
-                }
-                RelocationTarget::RodataOffset(target) => {
-                    usize::try_from(*target).is_ok_and(|target| target < self.rodata.len())
-                }
-                RelocationTarget::HelperId(_) => true,
-            };
-            if !target_is_valid {
-                return Err(ContractError::InvalidRco(
-                    "relocation target is outside its section",
-                ));
-            }
-        }
-
-        if self.metadata.trap_offsets.len() > self.code.len()
-            || self.metadata.branch_targets.len() > self.code.len()
-            || self.metadata.unsupported_classes.len() > 64
-        {
-            return Err(ContractError::InvalidRco("metadata count is out of bounds"));
-        }
-        for offset in self
-            .metadata
-            .trap_offsets
-            .iter()
-            .chain(&self.metadata.branch_targets)
-        {
-            if usize::try_from(*offset).map_or(true, |offset| offset >= self.code.len()) {
-                return Err(ContractError::InvalidRco("metadata offset is outside code"));
-            }
-        }
-        let mut unsupported_classes = BTreeSet::new();
-        for class in &self.metadata.unsupported_classes {
-            if class.is_empty() || class.len() > 256 || !unsupported_classes.insert(class.as_str())
-            {
-                return Err(ContractError::InvalidRco(
-                    "unsupported-metadata class is invalid or duplicate",
-                ));
-            }
-        }
-
-        let executable_bytes = u64::try_from(self.code.len())
-            .map_err(|_| ContractError::InvalidRco("code length overflow"))?;
-        let rodata_bytes = u64::try_from(self.rodata.len())
-            .map_err(|_| ContractError::InvalidRco("rodata length overflow"))?;
-        let metadata_bytes = canonical_metadata_bytes(&self.entrypoints, &self.metadata)?;
-        if self.resources.executable_bytes != executable_bytes
-            || self.resources.rodata_bytes != rodata_bytes
-            || self.resources.metadata_bytes != metadata_bytes
-        {
-            return Err(ContractError::InvalidRco(
-                "section resource accounting mismatch",
-            ));
-        }
+        validate_rco_identity_and_section_counts(self)?;
+        validate_rco_entrypoints(self)?;
+        validate_rco_relocations(self)?;
+        validate_rco_metadata_and_resources(self)?;
         Ok(())
     }
 
@@ -549,6 +441,133 @@ impl UnsignedFixedProbeRcoV0 {
             payload_sha256,
         })
     }
+}
+
+fn validate_rco_identity_and_section_counts(
+    rco: &UnsignedFixedProbeRcoV0,
+) -> Result<(), ContractError> {
+    if rco.schema_version != FIXED_RCO_SCHEMA_V0 {
+        return Err(ContractError::UnsupportedSchema(rco.schema_version));
+    }
+    if rco.plan_sha256 == Hash32::default()
+        || rco.compiler_sha256 == Hash32::default()
+        || rco.transcript_sha256 == Hash32::default()
+    {
+        return Err(ContractError::InvalidRco(
+            "RCO identity hashes must be nonzero",
+        ));
+    }
+    if rco.code.is_empty() || rco.code.len() > MAX_RCO_CODE_BYTES {
+        return Err(ContractError::InvalidRco("code length is out of bounds"));
+    }
+    if rco.rodata.len() > MAX_RCO_RODATA_BYTES {
+        return Err(ContractError::InvalidRco("rodata length is out of bounds"));
+    }
+    if rco.relocations.len() > MAX_RCO_RELOCATIONS {
+        return Err(ContractError::InvalidRco("too many relocations"));
+    }
+    if rco.entrypoints.is_empty() || rco.entrypoints.len() > MAX_RCO_ENTRYPOINTS {
+        return Err(ContractError::InvalidRco(
+            "entrypoint count is out of bounds",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rco_entrypoints(rco: &UnsignedFixedProbeRcoV0) -> Result<(), ContractError> {
+    let mut entrypoint_names = BTreeSet::new();
+    for entrypoint in &rco.entrypoints {
+        if entrypoint.name.is_empty() || entrypoint.name.len() > 128 {
+            return Err(ContractError::InvalidRco("invalid entrypoint name"));
+        }
+        if !entrypoint_names.insert(entrypoint.name.as_str()) {
+            return Err(ContractError::InvalidRco("duplicate entrypoint name"));
+        }
+        let offset = usize::try_from(entrypoint.code_offset)
+            .map_err(|_| ContractError::InvalidRco("entrypoint offset overflow"))?;
+        if offset >= rco.code.len() {
+            return Err(ContractError::InvalidRco("entrypoint is outside code"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rco_relocations(rco: &UnsignedFixedProbeRcoV0) -> Result<(), ContractError> {
+    let mut relocation_offsets = BTreeSet::new();
+    for relocation in &rco.relocations {
+        let offset = usize::try_from(relocation.code_offset)
+            .map_err(|_| ContractError::InvalidRco("relocation offset overflow"))?;
+        let width = match relocation.kind {
+            RelocationKind::PcRelative32 => 4,
+            RelocationKind::Absolute64 => 8,
+        };
+        if offset
+            .checked_add(width)
+            .is_none_or(|end| end > rco.code.len())
+            || !relocation_offsets.insert(offset)
+        {
+            return Err(ContractError::InvalidRco(
+                "relocation is duplicate or outside code",
+            ));
+        }
+        let target_is_valid = match &relocation.target {
+            RelocationTarget::CodeOffset(target) => {
+                usize::try_from(*target).is_ok_and(|target| target < rco.code.len())
+            }
+            RelocationTarget::RodataOffset(target) => {
+                usize::try_from(*target).is_ok_and(|target| target < rco.rodata.len())
+            }
+            RelocationTarget::HelperId(_) => true,
+        };
+        if !target_is_valid {
+            return Err(ContractError::InvalidRco(
+                "relocation target is outside its section",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rco_metadata_and_resources(rco: &UnsignedFixedProbeRcoV0) -> Result<(), ContractError> {
+    if rco.metadata.trap_offsets.len() > rco.code.len()
+        || rco.metadata.branch_targets.len() > rco.code.len()
+        || rco.metadata.unsupported_classes.len() > 64
+    {
+        return Err(ContractError::InvalidRco("metadata count is out of bounds"));
+    }
+    for offset in rco
+        .metadata
+        .trap_offsets
+        .iter()
+        .chain(&rco.metadata.branch_targets)
+    {
+        if usize::try_from(*offset).map_or(true, |offset| offset >= rco.code.len()) {
+            return Err(ContractError::InvalidRco("metadata offset is outside code"));
+        }
+    }
+    let mut unsupported_classes = BTreeSet::new();
+    for class in &rco.metadata.unsupported_classes {
+        if class.is_empty() || class.len() > 256 || !unsupported_classes.insert(class.as_str()) {
+            return Err(ContractError::InvalidRco(
+                "unsupported-metadata class is invalid or duplicate",
+            ));
+        }
+    }
+
+    let executable_bytes = u64::try_from(rco.code.len())
+        .map_err(|_| ContractError::InvalidRco("code length overflow"))?;
+    let rodata_bytes = u64::try_from(rco.rodata.len())
+        .map_err(|_| ContractError::InvalidRco("rodata length overflow"))?;
+    let metadata_bytes = canonical_metadata_bytes(&rco.entrypoints, &rco.metadata)?;
+    if rco.resources.executable_bytes != executable_bytes
+        || rco.resources.rodata_bytes != rodata_bytes
+        || rco.resources.metadata_bytes != metadata_bytes
+    {
+        return Err(ContractError::InvalidRco(
+            "section resource accounting mismatch",
+        ));
+    }
+    Ok(())
 }
 
 /// Immutable, address-free provisional fixed-probe RCO envelope.
@@ -1099,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_plan_rejects_unrecognized_semantics_or_lowering() {
+    fn fixed_plan_rejects_unrecognized_contract_or_input_bound() {
         let mut plan = test_plan();
         plan.semantics_sha256 = Hash32::of(b"different-semantics");
         assert!(matches!(

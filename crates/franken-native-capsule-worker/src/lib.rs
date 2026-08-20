@@ -114,24 +114,7 @@ pub fn compile_fixed_region(
         trap_offsets,
         branch_targets,
     } = compiled;
-    let audited_code_sha256 = Hash32::of(&FIXED_PROBE_MACHINE_CODE_V1);
-    if audited_code_sha256 != FIXED_PROBE_CODE_SHA256 {
-        return Err(WorkerError::InconsistentMachineCodeAllowlist {
-            declared_sha256: FIXED_PROBE_CODE_SHA256,
-            computed_sha256: audited_code_sha256,
-        });
-    }
-    let code_sha256 = Hash32::of(&code);
-    if code.as_slice() != FIXED_PROBE_MACHINE_CODE_V1 {
-        return Err(WorkerError::UnexpectedMachineCode {
-            expected_sha256: FIXED_PROBE_CODE_SHA256,
-            observed_sha256: code_sha256,
-            expected_len: u64::try_from(FIXED_PROBE_MACHINE_CODE_V1.len())
-                .map_err(|_| WorkerError::ResourceOverflow)?,
-            observed_len: u64::try_from(code.len()).map_err(|_| WorkerError::ResourceOverflow)?,
-            observed_prefix: code.iter().take(64).copied().collect(),
-        });
-    }
+    let code_sha256 = validate_machine_code_allowlist(&code)?;
     let compile_elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let code_len = u64::try_from(code.len()).map_err(|_| WorkerError::ResourceOverflow)?;
     if compile_elapsed_ns > authorization.budgets.elapsed_ns {
@@ -241,6 +224,28 @@ fn validate_compiler_target(target: TargetId) -> Result<(), WorkerError> {
         return Err(WorkerError::TargetUnavailable);
     }
     Ok(())
+}
+
+fn validate_machine_code_allowlist(code: &[u8]) -> Result<Hash32, WorkerError> {
+    let audited_code_sha256 = Hash32::of(&FIXED_PROBE_MACHINE_CODE_V1);
+    if audited_code_sha256 != FIXED_PROBE_CODE_SHA256 {
+        return Err(WorkerError::InconsistentMachineCodeAllowlist {
+            declared_sha256: FIXED_PROBE_CODE_SHA256,
+            computed_sha256: audited_code_sha256,
+        });
+    }
+    let code_sha256 = Hash32::of(code);
+    if code != FIXED_PROBE_MACHINE_CODE_V1 {
+        return Err(WorkerError::UnexpectedMachineCode {
+            expected_sha256: FIXED_PROBE_CODE_SHA256,
+            observed_sha256: code_sha256,
+            expected_len: u64::try_from(FIXED_PROBE_MACHINE_CODE_V1.len())
+                .map_err(|_| WorkerError::ResourceOverflow)?,
+            observed_len: u64::try_from(code.len()).map_err(|_| WorkerError::ResourceOverflow)?,
+            observed_prefix: code.iter().take(64).copied().collect(),
+        });
+    }
+    Ok(code_sha256)
 }
 
 fn compile_sum_to_exclusive_u64() -> Result<CompiledMachineCode, WorkerError> {
