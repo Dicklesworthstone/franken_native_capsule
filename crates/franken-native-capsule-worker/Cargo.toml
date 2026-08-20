@@ -8,8 +8,18 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cranelift-assembler-x64.workspace = true
+cranelift-assembler-x64-meta.workspace = true
+cranelift-bforest.workspace = true
+cranelift-bitset.workspace = true
 cranelift-codegen.workspace = true
+cranelift-codegen-meta.workspace = true
+cranelift-codegen-shared.workspace = true
+cranelift-control.workspace = true
+cranelift-entity.workspace = true
 cranelift-frontend.workspace = true
+cranelift-isle.workspace = true
+cranelift-srcgen.workspace = true
 frankenengine-native-capsule-api = { path = "../frankenengine-native-capsule-api" }
 postcard.workspace = true
 sha2.workspace = true
