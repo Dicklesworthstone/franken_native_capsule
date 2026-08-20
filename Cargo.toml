@@ -1,0 +1,48 @@
+[workspace]
+members = [
+  "crates/frankenengine-native-capsule-api",
+  "crates/frankenengine-native-capsule",
+  "crates/franken-native-capsule-worker",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+authors = ["Franken Native Capsule Contributors"]
+license = "MIT"
+repository = "https://github.com/franken-suite/franken_native_capsule"
+
+[workspace.dependencies]
+cranelift-codegen = "=0.134.2"
+cranelift-frontend = "=0.134.2"
+cranelift-module = "=0.134.2"
+libc = "=0.2.189"
+postcard = { version = "=1.1.3", features = ["alloc"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+sha2 = "=0.10.9"
+target-lexicon = "=0.13.5"
+thiserror = "=2.0.17"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.release-perf]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(capsule_fixed_probe)"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -1,0 +1,22 @@
+[package]
+name = "frankenengine-native-capsule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+embedded-fixed-probe = ["dep:franken-native-capsule-worker"]
+
+[dependencies]
+franken-native-capsule-worker = { path = "../franken-native-capsule-worker", optional = true }
+frankenengine-native-capsule-api = { path = "../frankenengine-native-capsule-api" }
+libc.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

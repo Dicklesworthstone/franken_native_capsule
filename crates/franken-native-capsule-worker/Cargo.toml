@@ -1,0 +1,20 @@
+[package]
+name = "franken-native-capsule-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+frankenengine-native-capsule-api = { path = "../frankenengine-native-capsule-api" }
+postcard.workspace = true
+sha2.workspace = true
+target-lexicon.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
