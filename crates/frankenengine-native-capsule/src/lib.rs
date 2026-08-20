@@ -46,11 +46,12 @@ pub use arch::x86_64::raw_invoke::RawInvokeError as FixedProbeInvokeError;
 #[cfg(feature = "embedded-fixed-probe")]
 pub use platform::linux::executable_memory::ExecutableMemoryError as FixedProbeMemoryError;
 
-/// Process-local replay guard for bring-up activation nonces.
+/// Caller-owned replay guard for bring-up activation nonces.
 ///
-/// Production routing still requires the ADR's externally owned durable nonce
-/// and signature verifier. This bounded registry prevents accidental reuse in
-/// the fixed embedded probe without pretending to be that control plane.
+/// Each instance defines a separate replay domain. Production routing still
+/// requires the ADR's externally owned durable nonce and signature verifier.
+/// This bounded registry prevents accidental reuse within one fixed-probe
+/// context without pretending to be that control plane.
 #[derive(Debug, Default)]
 #[cfg(feature = "embedded-fixed-probe")]
 pub struct ActivationNonceRegistry {
@@ -205,7 +206,7 @@ pub enum CapsuleError {
     /// The host lacks the complete required x86-64-v3 feature baseline.
     #[error("x86-64-v3 target features are unavailable")]
     TargetFeaturesUnavailable,
-    /// The activation nonce was empty or already consumed in this process.
+    /// The activation nonce was empty or already consumed by the supplied registry.
     #[error("activation nonce is empty or already consumed")]
     ActivationNonceReused,
     /// Executable mapping, protection, or retirement failed.
