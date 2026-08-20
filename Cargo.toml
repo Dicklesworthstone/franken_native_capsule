@@ -20,10 +20,10 @@ cranelift-frontend = "=0.134.2"
 cranelift-module = "=0.134.2"
 libc = "=0.2.189"
 postcard = { version = "=1.1.3", features = ["alloc"] }
-serde = { version = "=1.0.228", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive"] }
 sha2 = "=0.10.9"
 target-lexicon = "=0.13.5"
-thiserror = "=2.0.17"
+thiserror = "=2.0.20"
 
 [profile.release]
 opt-level = 3
