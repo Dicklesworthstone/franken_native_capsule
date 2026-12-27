@@ -1,5 +1,10 @@
-//! Address-free structural validation for the initial fixed native probe.
+//! Address-free structural validation of what the pinned worker compiled.
 
+#[cfg(feature = "embedded-frame-regions")]
+use franken_native_capsule_worker::frame_region::{
+    FRAME_REGION_ENTRYPOINT, FRAME_REGION_UNSUPPORTED_METADATA, FrameRegionCompilation,
+    frame_region_compiler_sha256,
+};
 #[cfg(feature = "embedded-fixed-probe")]
 use franken_native_capsule_worker::{
     FIXED_PROBE_CODE_SHA256, FIXED_PROBE_MACHINE_CODE_V1, FixedRegionCompilation,
@@ -7,8 +12,9 @@ use franken_native_capsule_worker::{
 };
 #[cfg(feature = "embedded-fixed-probe")]
 use frankenengine_native_capsule_api::{
-    ActivationAuthorizationV1, AuthorityProfile, CodeMode, FaultDomain, FixedRegionOperation,
-    Hash32, OperatorMode, SandboxProfile, SignatureId, TargetId, canonical_metadata_bytes,
+    ActivationAuthorizationV1, AuthorityProfile, CodeMode, CompilationReceiptV1, FaultDomain,
+    FixedRegionOperation, Hash32, OperatorMode, SandboxProfile, SignatureId, TargetId,
+    canonical_metadata_bytes,
 };
 use frankenengine_native_capsule_api::{ContractError, SealedFixedProbeRcoV0};
 #[cfg(feature = "embedded-fixed-probe")]
@@ -88,15 +94,8 @@ pub(crate) fn validate_fixed_probe<'a>(
         return Err(ValidationError::TargetOrCompilerMismatch);
     }
 
-    if receipt.plan_sha256 != rco.payload.plan_sha256
-        || receipt.rco_sha256 != rco.payload_sha256
-        || receipt.transcript_sha256 != rco.payload.transcript_sha256
-        || receipt.resources != rco.payload.resources
-    {
-        return Err(ValidationError::ReceiptMismatch);
-    }
-
-    validate_activation_authorization(compilation, authorization, now_unix_ns)?;
+    validate_receipt(rco, receipt)?;
+    validate_activation_authorization(rco, receipt, authorization, now_unix_ns)?;
     validate_fixed_probe_payload(rco)?;
 
     let entrypoint_offset = usize::try_from(rco.payload.entrypoints[0].code_offset)
@@ -108,19 +107,87 @@ pub(crate) fn validate_fixed_probe<'a>(
     })
 }
 
+/// Checks that a compiled frame region is what its plan, its receipt and the
+/// authorization say. Returns the offset of its entrypoint.
+///
+/// Nothing here proves the machine code itself: that is the pinned worker's
+/// part, and only the worker can make a [`FrameRegionCompilation`].
+#[cfg(feature = "embedded-frame-regions")]
+pub(crate) fn validate_frame_region(
+    compilation: &FrameRegionCompilation,
+    authorization: &ActivationAuthorizationV1,
+    now_unix_ns: u64,
+) -> Result<usize, ValidationError> {
+    let plan = compilation.plan();
+    let rco = compilation.rco();
+    let payload = &rco.payload;
+
+    let plan_sha256 = plan.canonical_hash()?;
+    rco.verify_seal()?;
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || plan.target != TargetId::LinuxX86_64V3
+        || payload.target != plan.target
+        || payload.plan_sha256 != plan_sha256
+        || payload.compiler_sha256 != frame_region_compiler_sha256()
+    {
+        return Err(ValidationError::TargetOrCompilerMismatch);
+    }
+    validate_receipt(rco, compilation.receipt())?;
+    validate_activation_authorization(rco, compilation.receipt(), authorization, now_unix_ns)?;
+
+    if !payload.rodata.is_empty()
+        || !payload.relocations.is_empty()
+        || !payload.metadata.leaf_without_gc_or_helpers
+        || payload.metadata.unsupported_classes != FRAME_REGION_UNSUPPORTED_METADATA
+    {
+        return Err(ValidationError::InvalidFrameRegion(
+            "code is not a leaf function without relocations",
+        ));
+    }
+    let [entrypoint] = payload.entrypoints.as_slice() else {
+        return Err(ValidationError::InvalidFrameRegion(
+            "code must have one entrypoint",
+        ));
+    };
+    if entrypoint.name != FRAME_REGION_ENTRYPOINT
+        || entrypoint.code_offset != 0
+        || entrypoint.signature != SignatureId::FrameToU64
+    {
+        return Err(ValidationError::InvalidFrameRegion(
+            "entrypoint contract mismatch",
+        ));
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "embedded-fixed-probe")]
+fn validate_receipt(
+    rco: &SealedFixedProbeRcoV0,
+    receipt: &CompilationReceiptV1,
+) -> Result<(), ValidationError> {
+    if receipt.plan_sha256 != rco.payload.plan_sha256
+        || receipt.rco_sha256 != rco.payload_sha256
+        || receipt.transcript_sha256 != rco.payload.transcript_sha256
+        || receipt.resources != rco.payload.resources
+    {
+        return Err(ValidationError::ReceiptMismatch);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "embedded-fixed-probe")]
 fn validate_activation_authorization(
-    compilation: &FixedRegionCompilation,
+    rco: &SealedFixedProbeRcoV0,
+    receipt: &CompilationReceiptV1,
     authorization: &ActivationAuthorizationV1,
     now_unix_ns: u64,
 ) -> Result<(), ValidationError> {
-    let receipt = compilation.receipt();
     if authorization.authorization_id == Hash32::default()
         || authorization.nonce == Hash32::default()
         || authorization.compile_authorization_id != receipt.authorization_id
         || authorization.compile_receipt_sha256 != receipt.canonical_hash()?
-        || authorization.rco_sha256 != compilation.rco().payload_sha256
-        || authorization.target != compilation.rco().payload.target
+        || authorization.rco_sha256 != rco.payload_sha256
+        || authorization.target != rco.payload.target
         || authorization.profile != receipt.profile
         || authorization.profile.code_mode != CodeMode::Jit
         || authorization.profile.fault_domain != FaultDomain::EmbeddedProcess
@@ -223,6 +290,10 @@ pub enum ValidationError {
     /// Fixed-probe structure was outside the narrow admitted subset.
     #[error("invalid fixed probe: {0}")]
     InvalidFixedProbe(&'static str),
+    /// Frame-region structure was outside the admitted subset.
+    #[cfg(feature = "embedded-frame-regions")]
+    #[error("invalid frame region: {0}")]
+    InvalidFrameRegion(&'static str),
 }
 
 #[cfg(all(test, feature = "embedded-fixed-probe"))]

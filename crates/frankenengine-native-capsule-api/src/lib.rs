@@ -10,13 +10,15 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+pub mod frame_region;
+
 /// Current wire major version.
 pub const WIRE_MAJOR_V1: u16 = 1;
 /// Current wire minor version. Minor zero is the supported N-1 peer.
 pub const WIRE_MINOR_CURRENT: u16 = 1;
 /// Oldest supported wire minor version.
 pub const WIRE_MINOR_MINIMUM: u16 = 0;
-/// Provisional RCO schema for the non-production fixed probe.
+/// Provisional RCO schema of the fixed probe and of frame regions.
 pub const FIXED_RCO_SCHEMA_V0: u16 = 0;
 /// Provisional native-region-plan schema for the non-production fixed probe.
 pub const FIXED_NRP_SCHEMA_V0: u16 = 0;
@@ -227,6 +229,8 @@ pub enum TargetId {
 pub enum SignatureId {
     /// One unsigned 64-bit argument and one unsigned 64-bit result.
     U64ToU64,
+    /// A pointer to a frame of 64-bit slots and one unsigned 64-bit result.
+    FrameToU64,
 }
 
 /// The initial fixed, non-JavaScript compilation operations.

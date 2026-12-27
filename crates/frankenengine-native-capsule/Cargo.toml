@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = []
 embedded-fixed-probe = ["dep:franken-native-capsule-worker"]
+embedded-frame-regions = ["embedded-fixed-probe"]
 
 [dependencies]
 franken-native-capsule-worker = { path = "../franken-native-capsule-worker", optional = true }

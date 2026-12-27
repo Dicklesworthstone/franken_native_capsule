@@ -5,6 +5,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, Signature, UserFuncName, types};
+use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use frankenengine_native_capsule_api::{
@@ -16,6 +17,8 @@ use frankenengine_native_capsule_api::{
 use std::time::Instant;
 use target_lexicon::triple;
 use thiserror::Error;
+
+pub mod frame_region;
 
 /// Exact backend release required by ADR-0010.
 pub const CRANELIFT_VERSION: &str = "0.134.2";
@@ -40,10 +43,28 @@ pub const FIXED_PROBE_CODE_SHA256: Hash32 = Hash32([
 
 const COMPILER_IDENTITY: &[u8] = b"cranelift-codegen=0.134.2;cranelift-frontend=0.134.2;triple=x86_64-unknown-linux-gnu;target=x86-64-v3;opt=speed;pic=false;cfg-info=true";
 
+const FIXED_PROBE_SETTINGS: [(&str, &str); 3] = [
+    ("opt_level", "speed"),
+    ("is_pic", "false"),
+    ("machine_code_cfg_info", "true"),
+];
+
 struct CompiledMachineCode {
     code: Vec<u8>,
     trap_offsets: Vec<u32>,
     branch_targets: Vec<u32>,
+    stack_bytes: u32,
+}
+
+/// What an RCO says about the origin and the entry of its code.
+#[derive(Clone, Copy)]
+struct CodeIdentity {
+    plan_sha256: Hash32,
+    target: TargetId,
+    compiler: &'static [u8],
+    entrypoint: &'static str,
+    signature: SignatureId,
+    unsupported: [&'static str; 2],
 }
 
 /// Returns the exact compiler identity digest sealed into fixed-probe RCOs.
@@ -102,27 +123,61 @@ pub fn compile_fixed_region(
 ) -> Result<FixedRegionCompilation, WorkerError> {
     plan.validate()?;
     let plan_sha256 = plan.canonical_hash()?;
-    validate_authorization(plan, plan_sha256, authorization, now_unix_ns)?;
+    validate_authorization(plan.target, plan_sha256, authorization, now_unix_ns)?;
     validate_compiler_target(plan.target)?;
 
     let started = Instant::now();
     let compiled = match plan.operation {
         FixedRegionOperation::SumToExclusiveU64 => compile_sum_to_exclusive_u64()?,
     };
+    validate_machine_code_allowlist(&compiled.code)?;
+    let (rco, receipt) = seal_compilation(
+        compiled,
+        CodeIdentity {
+            plan_sha256,
+            target: plan.target,
+            compiler: COMPILER_IDENTITY,
+            entrypoint: "sum_to_exclusive_u64",
+            signature: SignatureId::U64ToU64,
+            unsupported: [
+                "system-v-unwind-not-emitted-for-fixed-leaf-probe-v1",
+                "safepoint-stackmap-osr-deopt-not-applicable-to-fixed-leaf-probe-v1",
+            ],
+        },
+        authorization,
+        started,
+    )?;
+    Ok(FixedRegionCompilation {
+        rco,
+        receipt,
+        plan: plan.clone(),
+    })
+}
+
+/// Seals leaf code without relocations and proposes the receipt for it.
+fn seal_compilation(
+    compiled: CompiledMachineCode,
+    identity: CodeIdentity,
+    authorization: &CompileAuthorizationV1,
+    started: Instant,
+) -> Result<(SealedFixedProbeRcoV0, CompilationReceiptV1), WorkerError> {
     let CompiledMachineCode {
         code,
         trap_offsets,
         branch_targets,
+        stack_bytes: _,
     } = compiled;
-    let code_sha256 = validate_machine_code_allowlist(&code)?;
+    let code_sha256 = Hash32::of(&code);
     let compile_elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let code_len = u64::try_from(code.len()).map_err(|_| WorkerError::ResourceOverflow)?;
     if compile_elapsed_ns > authorization.budgets.elapsed_ns {
         return Err(WorkerError::ResourceLimit);
     }
 
-    let compiler_sha256 = compiler_identity_sha256();
+    let plan_sha256 = identity.plan_sha256;
+    let compiler_sha256 = Hash32::of(identity.compiler);
     let transcript_sha256 = compilation_transcript_hash(
+        identity.compiler,
         plan_sha256,
         compiler_sha256,
         code_sha256,
@@ -130,18 +185,15 @@ pub fn compile_fixed_region(
         &branch_targets,
     );
     let entrypoints = vec![EntrypointV1 {
-        name: "sum_to_exclusive_u64".to_owned(),
+        name: identity.entrypoint.to_owned(),
         code_offset: 0,
-        signature: SignatureId::U64ToU64,
+        signature: identity.signature,
     }];
     let metadata = MetadataCoverageV1 {
         leaf_without_gc_or_helpers: true,
         trap_offsets,
         branch_targets,
-        unsupported_classes: vec![
-            "system-v-unwind-not-emitted-for-fixed-leaf-probe-v1".to_owned(),
-            "safepoint-stackmap-osr-deopt-not-applicable-to-fixed-leaf-probe-v1".to_owned(),
-        ],
+        unsupported_classes: identity.unsupported.map(str::to_owned).to_vec(),
     };
     let metadata_bytes = canonical_metadata_bytes(&entrypoints, &metadata)?;
     let resources = ResourceEstimateV1 {
@@ -156,7 +208,7 @@ pub fn compile_fixed_region(
         plan_sha256,
         compiler_sha256,
         transcript_sha256,
-        target: plan.target,
+        target: identity.target,
         code,
         rodata: Vec::new(),
         relocations: Vec::new(),
@@ -182,21 +234,17 @@ pub fn compile_fixed_region(
         measured_compile_elapsed_ns: compile_elapsed_ns,
         measured_compile_peak_bytes: None,
     };
-    Ok(FixedRegionCompilation {
-        rco,
-        receipt,
-        plan: plan.clone(),
-    })
+    Ok((rco, receipt))
 }
 
 fn validate_authorization(
-    plan: &FixedNativeRegionPlanV0,
+    target: TargetId,
     plan_sha256: Hash32,
     authorization: &CompileAuthorizationV1,
     now_unix_ns: u64,
 ) -> Result<(), WorkerError> {
     if authorization.plan_sha256 != plan_sha256
-        || authorization.target != plan.target
+        || authorization.target != target
         || now_unix_ns < authorization.not_before_unix_ns
         || now_unix_ns > authorization.expires_unix_ns
         || authorization.budgets.elapsed_ns == 0
@@ -226,7 +274,7 @@ fn validate_compiler_target(target: TargetId) -> Result<(), WorkerError> {
     Ok(())
 }
 
-fn validate_machine_code_allowlist(code: &[u8]) -> Result<Hash32, WorkerError> {
+fn validate_machine_code_allowlist(code: &[u8]) -> Result<(), WorkerError> {
     let audited_code_sha256 = Hash32::of(&FIXED_PROBE_MACHINE_CODE_V1);
     if audited_code_sha256 != FIXED_PROBE_CODE_SHA256 {
         return Err(WorkerError::InconsistentMachineCodeAllowlist {
@@ -234,40 +282,38 @@ fn validate_machine_code_allowlist(code: &[u8]) -> Result<Hash32, WorkerError> {
             computed_sha256: audited_code_sha256,
         });
     }
-    let code_sha256 = Hash32::of(code);
     if code != FIXED_PROBE_MACHINE_CODE_V1 {
         return Err(WorkerError::UnexpectedMachineCode {
             expected_sha256: FIXED_PROBE_CODE_SHA256,
-            observed_sha256: code_sha256,
+            observed_sha256: Hash32::of(code),
             expected_len: u64::try_from(FIXED_PROBE_MACHINE_CODE_V1.len())
                 .map_err(|_| WorkerError::ResourceOverflow)?,
             observed_len: u64::try_from(code.len()).map_err(|_| WorkerError::ResourceOverflow)?,
             observed_prefix: code.iter().take(64).copied().collect(),
         });
     }
-    Ok(code_sha256)
+    Ok(())
 }
 
-fn compile_sum_to_exclusive_u64() -> Result<CompiledMachineCode, WorkerError> {
+fn host_isa(flags: &[(&str, &str)]) -> Result<OwnedTargetIsa, WorkerError> {
     let mut shared_flags = settings::builder();
-    shared_flags
-        .set("opt_level", "speed")
-        .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
-    shared_flags
-        .set("is_pic", "false")
-        .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
-    shared_flags
-        .set("machine_code_cfg_info", "true")
-        .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
-
+    for (name, value) in flags {
+        shared_flags
+            .set(name, value)
+            .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
+    }
     let mut isa_builder = cranelift_codegen::isa::lookup(triple!("x86_64-unknown-linux-gnu"))
         .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
     isa_builder
         .enable("x86-64-v3")
         .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
-    let isa = isa_builder
+    isa_builder
         .finish(settings::Flags::new(shared_flags))
-        .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))?;
+        .map_err(|error| WorkerError::BackendConfiguration(error.to_string()))
+}
+
+fn compile_sum_to_exclusive_u64() -> Result<CompiledMachineCode, WorkerError> {
+    let isa = host_isa(&FIXED_PROBE_SETTINGS)?;
     let frontend_config = isa.frontend_config();
 
     let mut signature = Signature::new(isa.default_call_conv());
@@ -315,11 +361,18 @@ fn compile_sum_to_exclusive_u64() -> Result<CompiledMachineCode, WorkerError> {
         builder.seal_all_blocks();
         builder.finalize(frontend_config);
     }
+    compile_function(function, isa.as_ref())
+}
 
+/// Compiles one function that must not need relocations or stack maps.
+fn compile_function(
+    function: Function,
+    isa: &dyn TargetIsa,
+) -> Result<CompiledMachineCode, WorkerError> {
     let mut context = Context::for_function(function);
     let mut control_plane = ControlPlane::default();
     let compiled = context
-        .compile(isa.as_ref(), &mut control_plane)
+        .compile(isa, &mut control_plane)
         .map_err(|error| WorkerError::Compilation(format!("{error:?}")))?;
     if !compiled.buffer.relocs().is_empty() {
         return Err(WorkerError::UnsupportedRelocation);
@@ -335,14 +388,20 @@ fn compile_sum_to_exclusive_u64() -> Result<CompiledMachineCode, WorkerError> {
         .map(|trap| trap.offset)
         .collect();
     let branch_targets = compiled.bb_starts.clone();
+    let stack_bytes = compiled
+        .buffer
+        .frame_layout()
+        .map_or(u32::MAX, |layout| layout.frame_to_fp_offset);
     Ok(CompiledMachineCode {
         code,
         trap_offsets,
         branch_targets,
+        stack_bytes,
     })
 }
 
 fn compilation_transcript_hash(
+    compiler: &[u8],
     plan_sha256: Hash32,
     compiler_sha256: Hash32,
     code_sha256: Hash32,
@@ -350,11 +409,11 @@ fn compilation_transcript_hash(
     branch_targets: &[u32],
 ) -> Hash32 {
     let mut transcript = Vec::with_capacity(
-        COMPILER_IDENTITY.len()
+        compiler.len()
             + 96
             + (trap_offsets.len() + branch_targets.len()) * std::mem::size_of::<u32>(),
     );
-    transcript.extend_from_slice(COMPILER_IDENTITY);
+    transcript.extend_from_slice(compiler);
     transcript.extend_from_slice(&plan_sha256.0);
     transcript.extend_from_slice(&compiler_sha256.0);
     transcript.extend_from_slice(&code_sha256.0);
@@ -379,7 +438,7 @@ pub enum WorkerError {
     /// Cranelift configuration could not be constructed.
     #[error("backend configuration failed: {0}")]
     BackendConfiguration(String),
-    /// Cranelift rejected or failed to compile the fixed plan.
+    /// Cranelift rejected or failed to compile the plan.
     #[error("compilation failed: {0}")]
     Compilation(String),
     /// Output exceeded an authorization resource ceiling.
@@ -388,11 +447,11 @@ pub enum WorkerError {
     /// Resource arithmetic overflowed.
     #[error("resource accounting overflow")]
     ResourceOverflow,
-    /// The fixed leaf probe unexpectedly emitted an external relocation.
-    #[error("fixed probe emitted an unsupported relocation")]
+    /// The code of a leaf function unexpectedly needs an external relocation.
+    #[error("compiled code needs an unsupported relocation")]
     UnsupportedRelocation,
-    /// The fixed leaf probe unexpectedly emitted a user stack map.
-    #[error("fixed probe emitted an unexpected stack map")]
+    /// The code of a leaf function unexpectedly has a user stack map.
+    #[error("compiled code has an unexpected stack map")]
     UnexpectedStackMap,
     /// The audited byte allowlist and its declared digest disagree.
     #[error(

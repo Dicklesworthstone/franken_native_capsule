@@ -39,14 +39,25 @@ Linux x86-64-v3 path:
   target, leaf metadata, entrypoint, authorization window/profile/epochs, and
   page-rounded executable-byte budget;
 - Linux maps a dedicated guard-page-surrounded region `PROT_NONE -> RW -> RX`,
-  never RWX, and the only raw call site admits the exact System V leaf ABI;
+  never RWX, and its raw call site admits the exact System V leaf ABI;
 - input is bounded by the NRP before native entry; retirement removes execute,
   zeroes the complete middle mapping, unmaps it, and reports reclaimed bytes;
 - tests compare multiple native results with an independent wrapping oracle,
   inspect `/proc/self/maps` for RX-without-W, exercise refusal and nonce replay,
   and prove the retired address is no longer mapped.
 
-The feature is off by default, so the ordinary runtime dependency graph does
+The opt-in `embedded-frame-regions` feature adds a second path with the same
+lifecycle. A frame-region plan is a graph of basic blocks over integer and
+floating-point variables and the 64-bit slots of one frame. The API crate
+validates it and defines its meaning with an evaluator; the worker lowers it;
+the runtime runs it on a caller's `&mut [u64]` that has exactly the plan's
+slots and at most `MAX_REGION_FUEL` fuel. Every loop spends fuel, so every run
+ends. A plan reads and writes nothing but its frame, calls nothing and has no
+JavaScript semantics. Tests compare native code with the evaluator on edge
+values and random plans; run them with `cargo test --all-features`, on a host
+with x86-64-v3 (elsewhere they pass without running native code).
+
+Both features are off by default, so the ordinary runtime dependency graph does
 not include the compiler worker or Cranelift. It is not an IPC worker, issuer
 signature verifier, durable nonce store, process sandbox/supervisor, unwind or
 CFI registrar, JavaScript NRP lowering, deoptimizer, OSR path, or production

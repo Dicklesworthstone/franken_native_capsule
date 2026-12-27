@@ -5,6 +5,8 @@
 //! exceptions only inside the architecture raw-invocation and platform
 //! mechanism modules explicitly annotated below.
 
+#[cfg(feature = "embedded-frame-regions")]
+pub mod frame_region;
 pub mod validator;
 
 #[cfg(feature = "embedded-fixed-probe")]
@@ -150,24 +152,31 @@ impl FixedProbeCapsule {
     /// Returns a typed error for an invalid retirement epoch or a failed
     /// executable-memory protection, zeroing, or unmap transition.
     pub fn retire(self, retirement_epoch: u64) -> Result<RetirementReceiptV1, CapsuleError> {
-        if retirement_epoch == 0 {
-            return Err(CapsuleError::InvalidRetirementEpoch);
-        }
-        let activation_id = self.activation_receipt.activation_id;
-        let final_image_sha256 = self.activation_receipt.final_image_sha256;
-        let refunded_executable_bytes = self.image.retire()?;
-        Ok(RetirementReceiptV1 {
-            activation_id,
-            final_image_sha256,
-            retirement_epoch,
-            refunded_executable_bytes,
-        })
+        retirement_receipt(self.image, &self.activation_receipt, retirement_epoch)
     }
 
     #[cfg(test)]
     fn mapping_range(&self) -> (usize, usize) {
         (self.image.executable_address(), self.image.executable_len())
     }
+}
+
+#[cfg(feature = "embedded-fixed-probe")]
+fn retirement_receipt(
+    image: ExecutableMemory,
+    activation: &ActivationReceiptV1,
+    retirement_epoch: u64,
+) -> Result<RetirementReceiptV1, CapsuleError> {
+    if retirement_epoch == 0 {
+        return Err(CapsuleError::InvalidRetirementEpoch);
+    }
+    let refunded_executable_bytes = image.retire()?;
+    Ok(RetirementReceiptV1 {
+        activation_id: activation.activation_id,
+        final_image_sha256: activation.final_image_sha256,
+        retirement_epoch,
+        refunded_executable_bytes,
+    })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -196,12 +205,12 @@ fn host_supports_x86_64_v3() -> bool {
     false
 }
 
-/// Typed failures for the fixed-probe activation lifecycle.
+/// Typed failures for the activation lifecycle.
 #[derive(Debug, Error)]
 #[cfg(feature = "embedded-fixed-probe")]
 pub enum CapsuleError {
     /// Structural, authorization, target, or receipt validation failed.
-    #[error("fixed-probe validation failed: {0}")]
+    #[error("validation failed: {0}")]
     Validation(#[from] ValidationError),
     /// The host lacks the complete required x86-64-v3 feature baseline.
     #[error("x86-64-v3 target features are unavailable")]
@@ -212,7 +221,7 @@ pub enum CapsuleError {
     /// Executable mapping, protection, or retirement failed.
     #[error("executable-memory lifecycle failed: {0}")]
     ExecutableMemory(#[from] ExecutableMemoryError),
-    /// Fixed raw entry failed before invocation.
+    /// Raw entry failed before invocation.
     #[error("raw invocation failed: {0}")]
     RawInvoke(#[from] RawInvokeError),
     /// Invocation exceeded the exact NRP input ceiling.
