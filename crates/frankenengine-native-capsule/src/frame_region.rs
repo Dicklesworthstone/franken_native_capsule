@@ -5,16 +5,19 @@ use crate::platform::linux::executable_memory::ExecutableMemory;
 use crate::validator::validate_frame_region;
 use crate::{ActivationNonceRegistry, CapsuleError, host_supports_x86_64_v3, retirement_receipt};
 use franken_native_capsule_worker::frame_region::FrameRegionCompilation;
+use frankenengine_native_capsule_api::frame_region::RegionBuffer;
 use frankenengine_native_capsule_api::{
     ActivationAuthorizationV1, ActivationPhase, ActivationReceiptV1, RetirementReceiptV1,
 };
 
-/// A native function over one frame of 64-bit slots, ready to run.
+/// A native function over one frame of 64-bit slots and a number of buffers,
+/// ready to run.
 pub struct FrameRegionCapsule {
     image: ExecutableMemory,
     entrypoint_offset: usize,
     slots: usize,
     fuel_slot: usize,
+    buffers: usize,
     activation_receipt: ActivationReceiptV1,
 }
 
@@ -54,6 +57,7 @@ impl FrameRegionCapsule {
             entrypoint_offset,
             slots: usize::from(compilation.plan().slots),
             fuel_slot: usize::from(compilation.plan().fuel_slot),
+            buffers: usize::from(compilation.plan().buffers),
             activation_receipt,
         })
     }
@@ -74,13 +78,18 @@ impl FrameRegionCapsule {
         self.fuel_slot
     }
 
+    pub(crate) fn buffers(&self) -> usize {
+        self.buffers
+    }
+
     /// Returns the proposal describing the enabled image.
     #[must_use]
     pub fn activation_receipt(&self) -> &ActivationReceiptV1 {
         &self.activation_receipt
     }
 
-    /// Runs the region over the frame and returns the number of its exit.
+    /// Runs the region over the frame and the buffers and returns the number of
+    /// its exit.
     ///
     /// The run ends by the fuel in the plan's fuel slot at the latest.
     ///
@@ -88,9 +97,14 @@ impl FrameRegionCapsule {
     ///
     /// Returns a typed error, without running anything, if the frame does not
     /// have exactly the plan's number of slots, or has more fuel than a run
-    /// may have.
-    pub fn execute(&self, frame: &mut [u64]) -> Result<u64, CapsuleError> {
-        Ok(invoke_frame_region(self, frame)?)
+    /// may have, or if there are not exactly as many buffers as the plan
+    /// declares.
+    pub fn execute(
+        &self,
+        frame: &mut [u64],
+        buffers: &mut [RegionBuffer<'_>],
+    ) -> Result<u64, CapsuleError> {
+        Ok(invoke_frame_region(self, frame, buffers)?)
     }
 
     /// Zeroes and unmaps the code and returns the proposal for its refund.
@@ -113,8 +127,8 @@ mod tests {
     use crate::{FixedProbeInvokeError, FixedProbeMemoryError};
     use franken_native_capsule_worker::frame_region::compile_frame_region;
     use frankenengine_native_capsule_api::frame_region::{
-        Comparison, FRAME_REGION_SCHEMA_V1, FloatOp, FrameRegionPlanV1, IntOp, MAX_REGION_FUEL,
-        RegionBlock, RegionOp, Terminator, VarKind,
+        Comparison, Element, FRAME_REGION_SCHEMA_V2, FloatFunction, FloatOp, FrameRegionPlanV2,
+        IntOp, MAX_REGION_BUFFERS, MAX_REGION_FUEL, RegionBlock, RegionOp, Terminator, VarKind,
     };
     use frankenengine_native_capsule_api::{
         AuthorityProfile, CodeMode, CompileAuthorizationV1, CompileBudgetsV1, ExecutionProfile,
@@ -147,7 +161,7 @@ mod tests {
         (1 << 53) + 1,
     ];
     const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
-    const FLOATS: [f64; 19] = [
+    const FLOATS: [f64; 24] = [
         0.0,
         -0.0,
         1.0,
@@ -167,9 +181,17 @@ mod tests {
         -TWO_TO_63 - 2048.0,
         f64::from_bits(0xfff8_0000_0000_0123),
         f64::from_bits(0x7ff0_0000_0000_0001),
+        // Halfway between two integers: one goes up to be even, one down, one
+        // to -0. Then one that is subnormal as an f32, and one halfway
+        // between two f32 numbers.
+        1.5,
+        2.5,
+        -0.5,
+        1e-40,
+        16_777_217.0,
     ];
 
-    fn authorize_compilation(plan: &FrameRegionPlanV1) -> TestResult<CompileAuthorizationV1> {
+    fn authorize_compilation(plan: &FrameRegionPlanV2) -> TestResult<CompileAuthorizationV1> {
         Ok(CompileAuthorizationV1 {
             authorization_id: Hash32::of(b"compile-authorization"),
             plan_sha256: plan.canonical_hash()?,
@@ -188,7 +210,7 @@ mod tests {
         })
     }
 
-    fn compile(plan: &FrameRegionPlanV1) -> TestResult<FrameRegionCompilation> {
+    fn compile(plan: &FrameRegionPlanV2) -> TestResult<FrameRegionCompilation> {
         Ok(compile_frame_region(
             plan,
             &authorize_compilation(plan)?,
@@ -213,7 +235,7 @@ mod tests {
         })
     }
 
-    fn activate(plan: &FrameRegionPlanV1) -> TestResult<FrameRegionCapsule> {
+    fn activate(plan: &FrameRegionPlanV2) -> TestResult<FrameRegionCapsule> {
         let compilation = compile(plan)?;
         Ok(FrameRegionCapsule::activate(
             &compilation,
@@ -223,36 +245,85 @@ mod tests {
         )?)
     }
 
-    /// Runs the plan both ways, with other data around the native frame, and
-    /// returns the exit both took.
+    /// The numbers of the buffers of a run: bytes, integers, floats.
+    #[derive(Clone, Debug)]
+    struct Data {
+        bytes: Vec<u8>,
+        ints: Vec<i32>,
+        floats: Vec<f64>,
+        /// How many numbers of each are a buffer of the plan.
+        used: [usize; 3],
+    }
+
+    impl Data {
+        /// The first number and those behind the used ones are for no plan.
+        fn new(numbers: &mut Numbers) -> Self {
+            Self {
+                bytes: (0..25).map(|_| numbers.next().to_le_bytes()[0]).collect(),
+                ints: (0..7)
+                    .map(|_| {
+                        let [a, b, c, d, ..] = numbers.next().to_le_bytes();
+                        i32::from_le_bytes([a, b, c, d])
+                    })
+                    .collect(),
+                floats: (0..5).map(|_| numbers.float()).collect(),
+                used: [23, 5, 3],
+            }
+        }
+
+        /// The bytes start behind the first one, which an allocator aligns.
+        fn buffers(&mut self) -> [RegionBuffer<'_>; 3] {
+            let [bytes, ints, floats] = self.used;
+            [
+                RegionBuffer::Bytes(&mut self.bytes[1..=bytes]),
+                RegionBuffer::Ints(&mut self.ints[1..=ints]),
+                RegionBuffer::Floats(&mut self.floats[1..=floats]),
+            ]
+        }
+
+        fn bits(&self) -> (&[u8], &[i32], Vec<u64>) {
+            let floats = self.floats.iter().map(|number| number.to_bits()).collect();
+            (&self.bytes, &self.ints, floats)
+        }
+    }
+
+    /// Runs the plan both ways, with other data around the native frame and
+    /// the buffers, and returns the exit both took.
     fn agree(
         capsule: &FrameRegionCapsule,
-        plan: &FrameRegionPlanV1,
+        plan: &FrameRegionPlanV2,
         frame: &[u64],
+        data: &mut Data,
     ) -> TestResult<u64> {
         const AROUND: u64 = 0xa5a5_5a5a_0ff0_f00f;
         let mut expected = frame.to_vec();
-        let exit = u64::from(plan.evaluate(&mut expected)?);
+        let before = data.clone();
+        let mut buffers = data.buffers();
+        let exit = u64::from(plan.evaluate(&mut expected, &mut buffers)?);
+        let evaluated = std::mem::replace(data, before);
         let mut native = vec![AROUND; 2];
         native.extend_from_slice(frame);
         native.extend([AROUND; 2]);
         let end = native.len() - 2;
+        let mut buffers = data.buffers();
         assert_eq!(
-            capsule.execute(&mut native[2..end])?,
+            capsule.execute(&mut native[2..end], &mut buffers)?,
             exit,
             "{plan:?} {frame:?}"
         );
         assert_eq!(&native[2..end], expected, "{plan:?} {frame:?}");
+        assert_eq!(data.bits(), evaluated.bits(), "{plan:?} {frame:?}");
         assert_eq!([&native[..2], &native[end..]].concat(), [AROUND; 4]);
         Ok(exit)
     }
 
-    fn plan(slots: u16, variables: Vec<VarKind>, blocks: Vec<RegionBlock>) -> FrameRegionPlanV1 {
-        FrameRegionPlanV1 {
-            schema_version: FRAME_REGION_SCHEMA_V1,
+    fn plan(slots: u16, variables: Vec<VarKind>, blocks: Vec<RegionBlock>) -> FrameRegionPlanV2 {
+        FrameRegionPlanV2 {
+            schema_version: FRAME_REGION_SCHEMA_V2,
             target: TargetId::LinuxX86_64V3,
             slots,
             fuel_slot: 0,
+            buffers: 3,
             variables,
             blocks,
         }
@@ -260,7 +331,7 @@ mod tests {
 
     /// Loads variables 0 to 3 (two integers, two floats) from slots 1 to 4,
     /// runs `op`, and stores the variables. Exit 1, or 2 if `op` left early.
-    fn one_operation(op: RegionOp) -> FrameRegionPlanV1 {
+    fn one_operation(op: RegionOp) -> FrameRegionPlanV2 {
         use VarKind::{Float, Int};
         let slots = || (0..4).map(|var| (var, var + 1));
         let mut ops: Vec<_> = slots()
@@ -295,9 +366,10 @@ mod tests {
         Comparison::Greater,
         Comparison::GreaterOrEqual,
     ];
-    const INT_OPS: [IntOp; 8] = [
+    const INT_OPS: [IntOp; 9] = [
         IntOp::Add,
         IntOp::Sub,
+        IntOp::Mul,
         IntOp::And,
         IntOp::Or,
         IntOp::Xor,
@@ -306,12 +378,50 @@ mod tests {
         IntOp::ShiftRightUnsigned,
     ];
     const FLOAT_OPS: [FloatOp; 4] = [FloatOp::Add, FloatOp::Sub, FloatOp::Mul, FloatOp::Div];
+    const FLOAT_FUNCTIONS: [FloatFunction; 7] = [
+        FloatFunction::SquareRoot,
+        FloatFunction::Absolute,
+        FloatFunction::Negate,
+        FloatFunction::Floor,
+        FloatFunction::Ceiling,
+        FloatFunction::Truncate,
+        FloatFunction::Nearest,
+    ];
+    const ELEMENTS: [Element; 8] = [
+        Element::Int8,
+        Element::Uint8,
+        Element::Int16,
+        Element::Uint16,
+        Element::Int32,
+        Element::Uint32,
+        Element::Float32,
+        Element::Float64,
+    ];
 
-    #[test]
-    fn every_operation_agrees_on_edge_values() -> TestResult {
-        if !host_supports_x86_64_v3() {
-            return Ok(());
-        }
+    /// A load and a store at the position in variable 1, for `one_operation`.
+    fn accesses(buffer: u16, element: Element) -> [RegionOp; 2] {
+        let var = if element.kind() == VarKind::Int { 0 } else { 2 };
+        let (position, exit) = (1, 2);
+        [
+            RegionOp::LoadElement {
+                dst: var,
+                buffer,
+                element,
+                position,
+                exit,
+            },
+            RegionOp::StoreElement {
+                buffer,
+                element,
+                position,
+                src: var,
+                exit,
+            },
+        ]
+    }
+
+    /// Every operation on variables at least once, for `one_operation`.
+    fn every_operation() -> Vec<RegionOp> {
         let (dst, lhs, rhs, exit) = (0, 0, 1, 2);
         let mut operations = vec![
             RegionOp::MulOrExit {
@@ -368,6 +478,14 @@ mod tests {
             },
         ];
         operations.extend(INT_OPS.map(|op| RegionOp::Int { op, dst, lhs, rhs }));
+        operations.extend(FLOAT_FUNCTIONS.map(|function| RegionOp::FloatUnary {
+            function,
+            dst: 3,
+            src: 2,
+        }));
+        for buffer in 0..3 {
+            operations.extend(ELEMENTS.iter().flat_map(|kind| accesses(buffer, *kind)));
+        }
         operations.extend(FLOAT_OPS.map(|op| RegionOp::Float {
             op,
             dst: 2,
@@ -388,9 +506,18 @@ mod tests {
                 rhs: 3,
             });
         }
+        operations
+    }
+
+    #[test]
+    fn every_operation_agrees_on_edge_values() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
         let fuel = [0, 1, 4, 5, 6, MAX_REGION_FUEL - 1, MAX_REGION_FUEL];
         let mut exits = [0_usize; 3];
-        for op in operations {
+        let mut data = Data::new(&mut Numbers(1));
+        for op in every_operation() {
             let plan = one_operation(op);
             let capsule = activate(&plan)?;
             for a in 0..FLOATS.len() {
@@ -402,12 +529,319 @@ mod tests {
                         FLOATS[a].to_bits(),
                         FLOATS[b].to_bits(),
                     ];
-                    exits[usize::try_from(agree(&capsule, &plan, &frame)?)?] += 1;
+                    let exit = agree(&capsule, &plan, &frame, &mut data)?;
+                    exits[usize::try_from(exit)?] += 1;
                 }
             }
         }
         // Both ways out were taken; otherwise the comparison shows little.
         assert!(exits[1] > 1_000 && exits[2] > 100, "{exits:?}");
+        Ok(())
+    }
+
+    /// The compiler can work these out itself and leave nothing to run.
+    #[test]
+    fn operations_on_constants_agree_too() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        let mut data = Data::new(&mut Numbers(5));
+        let pairs = || (0..FLOATS.len()).flat_map(|a| [0, 1, 7].map(|more| (a, a + more)));
+        let slots = u16::try_from(1 + 4 * pairs().count())?;
+        for op in every_operation() {
+            if op.exit().is_some() {
+                continue;
+            }
+            let mut ops = Vec::new();
+            for ((a, b), slot) in pairs().zip((1..).step_by(4)) {
+                let int = |dst, number: usize| RegionOp::IntConst {
+                    dst,
+                    value: INTS[number % INTS.len()],
+                };
+                let float = |dst, number: usize| RegionOp::FloatConst {
+                    dst,
+                    bits: FLOATS[number % FLOATS.len()].to_bits(),
+                };
+                ops.extend([int(0, a), int(1, b), float(2, a), float(3, b), op]);
+                ops.extend((0..4).map(|src| RegionOp::StoreSlot {
+                    src,
+                    slot: slot + src,
+                }));
+            }
+            let end = Terminator::Exit(1);
+            let variables = vec![VarKind::Int, VarKind::Int, VarKind::Float, VarKind::Float];
+            let plan = plan(slots, variables, vec![RegionBlock { ops, end }]);
+            let frame = vec![0; usize::from(slots)];
+            assert_eq!(agree(&activate(&plan)?, &plan, &frame, &mut data)?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_buffers_are_never_overrun() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        let mut data = Data::new(&mut Numbers(4));
+        let used = data.used;
+        for (buffer, size) in [(0, 1), (1, 4), (2, 8)] {
+            for (op, element) in ELEMENTS
+                .iter()
+                .flat_map(|kind| accesses(buffer, *kind).map(|op| (op, *kind)))
+            {
+                let plan = one_operation(op);
+                let capsule = activate(&plan)?;
+                for count in 0..=8 / size {
+                    data.used[usize::from(buffer)] = count;
+                    let last = i64::try_from(count * size)? - i64::from(element.width());
+                    for position in -9..=9_i64 {
+                        let float = (1.0 / 3.0_f64).to_bits();
+                        let frame = [1, u64::MAX / 3, position.cast_unsigned(), float, float];
+                        let exit = agree(&capsule, &plan, &frame, &mut data)?;
+                        let fits = (0..=last).contains(&position);
+                        assert_eq!(
+                            exit,
+                            if fits { 1 } else { 2 },
+                            "{element:?} at {position} of {count} times {size} bytes"
+                        );
+                    }
+                }
+                data.used = used;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_entry_of_the_table_has_its_own_buffer() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        // For each buffer: sum = 3 * sum + buffer[0]; buffer[0] = sum.
+        let count = u16::try_from(MAX_REGION_BUFFERS)?;
+        let mut ops = vec![RegionOp::IntConst { dst: 1, value: 3 }];
+        for buffer in 0..count {
+            let (element, position, exit) = (Element::Uint8, 3, 1);
+            ops.extend([
+                RegionOp::LoadElement {
+                    dst: 2,
+                    buffer,
+                    element,
+                    position,
+                    exit,
+                },
+                RegionOp::Int {
+                    op: IntOp::Mul,
+                    dst: 0,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                RegionOp::Int {
+                    op: IntOp::Add,
+                    dst: 0,
+                    lhs: 0,
+                    rhs: 2,
+                },
+                RegionOp::StoreElement {
+                    buffer,
+                    element,
+                    position,
+                    src: 0,
+                    exit,
+                },
+            ]);
+        }
+        let ends = [Terminator::Exit(0), Terminator::Exit(1)];
+        let blocks = [ops, Vec::new()]
+            .into_iter()
+            .zip(ends)
+            .map(|(ops, end)| RegionBlock { ops, end });
+        let mut plan = plan(1, vec![VarKind::Int; 4], blocks.collect());
+        plan.buffers = count;
+
+        let mut cells: Vec<u8> = (1..=16).collect();
+        let mut expected = cells.clone();
+        let mut sum = 0_u8;
+        for cell in &mut expected {
+            sum = sum.wrapping_mul(3).wrapping_add(*cell);
+            *cell = sum;
+        }
+        let mut buffers: Vec<_> = cells.chunks_mut(1).map(RegionBuffer::Bytes).collect();
+        assert_eq!(activate(&plan)?.execute(&mut [1], &mut buffers)?, 0);
+        assert_eq!(cells, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn every_entry_of_the_table_has_its_own_length() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        // Buffers of 1 to 16 bytes, one after the other. One byte is stored at
+        // the end of each and one behind it.
+        let count = u16::try_from(MAX_REGION_BUFFERS)?;
+        let mut cells = [0_u8; 17 * MAX_REGION_BUFFERS / 2];
+        let mut first = 0;
+        for buffer in 0..count {
+            let [_, store] = accesses(buffer, Element::Uint8);
+            let mut plan = one_operation(store);
+            plan.buffers = count;
+            let capsule = activate(&plan)?;
+            let length = usize::from(buffer) + 1;
+            for (position, exit) in [(length - 1, 1), (length, 2)] {
+                let mut rest = cells.as_mut_slice();
+                let mut buffers = Vec::new();
+                for length in 1..=MAX_REGION_BUFFERS {
+                    let (these, others) = rest.split_at_mut(length);
+                    buffers.push(RegionBuffer::Bytes(these));
+                    rest = others;
+                }
+                let mut frame = [1, length as u64, position as u64, 0, 0];
+                assert_eq!(capsule.execute(&mut frame, &mut buffers)?, exit);
+            }
+            first += length;
+            assert_eq!(usize::from(cells[first - 1]), length);
+            assert!(cells[first..].iter().all(|cell| *cell == 0));
+        }
+        assert_eq!(cells.iter().filter(|cell| **cell != 0).count(), 16);
+        Ok(())
+    }
+
+    #[test]
+    fn elements_outside_a_buffer_are_not_touched() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        let mut data = Data::new(&mut Numbers(2));
+        let lengths = data.buffers().map(|buffer| buffer.byte_length());
+        for (buffer, length) in (0..3).zip(lengths) {
+            let length = i64::try_from(length)?;
+            let edges = [
+                i64::MIN,
+                i64::MIN + 7,
+                i64::MAX - 7,
+                i64::MAX,
+                1 << 32,
+                1 << 62,
+            ];
+            let positions: Vec<i64> = (-9..=length + 9).chain(edges).collect();
+            for element in ELEMENTS {
+                for op in accesses(buffer, element) {
+                    let plan = one_operation(op);
+                    let capsule = activate(&plan)?;
+                    for &position in &positions {
+                        let last = length - i64::from(element.width());
+                        let fits = (0..=last).contains(&position);
+                        let float = (1.0 / 3.0_f64).to_bits();
+                        let frame = [1, u64::MAX / 3, position.cast_unsigned(), float, float];
+                        let before = data.clone();
+                        let exit = agree(&capsule, &plan, &frame, &mut data)?;
+                        assert_eq!(exit, if fits { 1 } else { 2 }, "{op:?} {position}");
+                        if !fits {
+                            assert_eq!(data.bits(), before.bits(), "{op:?} {position}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_number_of_buffers_runs_nothing() -> TestResult {
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        let capsule = activate(&one_operation(RegionOp::IntConst { dst: 0, value: 7 }))?;
+        let mut buffers = [(); 4].map(|()| RegionBuffer::Bytes(&mut []));
+        let mut frame = [1, 5, 0, 0, 0];
+        for count in [0, 2, 4] {
+            assert!(matches!(
+                capsule.execute(&mut frame, &mut buffers[..count]),
+                Err(CapsuleError::RawInvoke(FixedProbeInvokeError::BufferCount))
+            ));
+        }
+        assert_eq!(frame[1], 5);
+        assert_eq!(capsule.execute(&mut frame, &mut buffers[..3])?, 1);
+        assert_eq!(frame[1], 7);
+        Ok(())
+    }
+
+    #[test]
+    fn a_loop_sums_and_scales_an_array() -> TestResult {
+        use VarKind::{Float, Int};
+        if !host_supports_x86_64_v3() {
+            return Ok(());
+        }
+        // for (i = 0; i < 24; i += 8) { sum += a[i]; a[i] = floor(a[i] * a[i]) }
+        let (index, step, sum, value) = (0, 1, 2, 3);
+        let element = Element::Float64;
+        let plan = plan(
+            2,
+            vec![Int, Int, Float, Float],
+            vec![
+                RegionBlock {
+                    ops: vec![
+                        RegionOp::IntConst {
+                            dst: step,
+                            value: 8,
+                        },
+                        RegionOp::LoadElement {
+                            dst: value,
+                            buffer: 2,
+                            element,
+                            position: index,
+                            exit: 1,
+                        },
+                        RegionOp::SpendFuel { amount: 1, exit: 1 },
+                        RegionOp::Float {
+                            op: FloatOp::Add,
+                            dst: sum,
+                            lhs: sum,
+                            rhs: value,
+                        },
+                        RegionOp::Float {
+                            op: FloatOp::Mul,
+                            dst: value,
+                            lhs: value,
+                            rhs: value,
+                        },
+                        RegionOp::FloatUnary {
+                            function: FloatFunction::Floor,
+                            dst: value,
+                            src: value,
+                        },
+                        RegionOp::StoreElement {
+                            buffer: 2,
+                            element,
+                            position: index,
+                            src: value,
+                            exit: 1,
+                        },
+                        RegionOp::Int {
+                            op: IntOp::Add,
+                            dst: index,
+                            lhs: index,
+                            rhs: step,
+                        },
+                    ],
+                    end: Terminator::Jump(0),
+                },
+                RegionBlock {
+                    ops: vec![RegionOp::StoreSlot { slot: 1, src: sum }],
+                    end: Terminator::Exit(4),
+                },
+            ],
+        );
+        let mut data = Data::new(&mut Numbers(3));
+        data.floats = vec![7.0, 1.5, -2.5, 4.0, 7.0];
+        let mut frame = [100, 0];
+        assert_eq!(
+            activate(&plan)?.execute(&mut frame, &mut data.buffers())?,
+            4
+        );
+        assert_eq!(frame, [97, 3.0_f64.to_bits()]);
+        assert_eq!(data.floats, [7.0, 2.0, 6.0, 16.0, 7.0]);
         Ok(())
     }
 
@@ -460,13 +894,46 @@ mod tests {
         number + u16::from(number >= fuel)
     }
 
+    /// A load or a store, at the position that an integer variable has.
+    fn random_element_operation(numbers: &mut Numbers, exit: u16) -> RegionOp {
+        let (buffer, element) = (numbers.below(3), numbers.pick(&ELEMENTS));
+        let (var, position) = (numbers.below(EACH), numbers.below(EACH));
+        let var = match element.kind() {
+            VarKind::Int => var,
+            VarKind::Float => var + EACH,
+        };
+        if numbers.below(2) == 0 {
+            RegionOp::LoadElement {
+                dst: var,
+                buffer,
+                element,
+                position,
+                exit,
+            }
+        } else {
+            RegionOp::StoreElement {
+                buffer,
+                element,
+                position,
+                src: var,
+                exit,
+            }
+        }
+    }
+
     fn random_operation(numbers: &mut Numbers, fuel: u16, exits: Range<u16>) -> RegionOp {
         // Variables 0..EACH are integers, the next EACH are floats.
         let mut int = || numbers.below(EACH);
         let (dst, lhs, rhs) = (int(), int(), int());
         let float = |var| var + EACH;
         let exit = exits.start + numbers.below(exits.end - exits.start);
-        match numbers.below(20) {
+        match numbers.below(25) {
+            20..=23 => random_element_operation(numbers, exit),
+            24 => RegionOp::FloatUnary {
+                function: numbers.pick(&FLOAT_FUNCTIONS),
+                dst: float(dst),
+                src: float(lhs),
+            },
             0 => RegionOp::IntConst {
                 dst,
                 value: numbers.int(),
@@ -552,7 +1019,7 @@ mod tests {
 
     /// Blocks that spend fuel first and go on anywhere, blocks that do not and
     /// only go on further down, and blocks that store every variable and exit.
-    fn random_plan(numbers: &mut Numbers) -> FrameRegionPlanV1 {
+    fn random_plan(numbers: &mut Numbers) -> FrameRegionPlanV2 {
         let fuel = numbers.below(DATA_SLOTS + 1);
         let mut blocks = Vec::new();
         for index in 0..BODY_BLOCKS {
@@ -565,6 +1032,14 @@ mod tests {
                 });
                 first = 0;
             }
+            if index == 0 && numbers.below(8) != 0 {
+                // Most plans begin with the numbers of the frame, not with
+                // zeros, which hide much of what an operation does.
+                ops.extend((0..2 * EACH).map(|dst| RegionOp::LoadSlot {
+                    dst,
+                    slot: data_slot(dst, fuel),
+                }));
+            }
             for _ in 0..numbers.below(9) {
                 // Mostly out, sometimes into another block.
                 let exits = if numbers.below(4) == 0 {
@@ -572,11 +1047,18 @@ mod tests {
                 } else {
                     BODY_BLOCKS
                 };
-                ops.push(random_operation(
-                    numbers,
-                    fuel,
-                    exits..BODY_BLOCKS + EXIT_BLOCKS,
-                ));
+                let op = random_operation(numbers, fuel, exits..BODY_BLOCKS + EXIT_BLOCKS);
+                if let RegionOp::LoadElement { position, .. }
+                | RegionOp::StoreElement { position, .. } = op
+                    && numbers.below(5) != 0
+                {
+                    // Mostly inside, or near the end.
+                    ops.push(RegionOp::IntConst {
+                        dst: position,
+                        value: i64::from(numbers.below(28)) - 2,
+                    });
+                }
+                ops.push(op);
             }
             let mut target = || first + numbers.below(BODY_BLOCKS + 1 - first);
             let (then, otherwise) = (target(), target());
@@ -604,7 +1086,7 @@ mod tests {
         }
         let kinds = [VarKind::Int, VarKind::Float];
         let variables = kinds.map(|kind| vec![kind; usize::from(EACH)]).concat();
-        FrameRegionPlanV1 {
+        FrameRegionPlanV2 {
             fuel_slot: fuel,
             ..plan(1 + DATA_SLOTS, variables, blocks)
         }
@@ -631,7 +1113,9 @@ mod tests {
                     })
                     .collect();
                 frame.insert(usize::from(plan.fuel_slot), u64::from(numbers.below(200)));
-                exits[usize::try_from(agree(&capsule, &plan, &frame)?)?] += 1;
+                let mut data = Data::new(&mut numbers);
+                let exit = agree(&capsule, &plan, &frame, &mut data)?;
+                exits[usize::try_from(exit)?] += 1;
             }
         }
         assert!(exits[1..].iter().all(|count| *count > 500), "{exits:?}");
@@ -676,10 +1160,12 @@ mod tests {
             activate(&authorization, 2),
             Err(CapsuleError::ActivationNonceReused)
         ));
+        let mut data = Data::new(&mut Numbers(4));
+        let mut buffers = data.buffers();
         for slots in [0, 4, 6] {
             let mut frame = vec![9; slots];
             assert!(matches!(
-                capsule.execute(&mut frame),
+                capsule.execute(&mut frame, &mut buffers),
                 Err(CapsuleError::RawInvoke(FixedProbeInvokeError::FrameLength))
             ));
             assert_eq!(frame, vec![9; slots]);
@@ -687,12 +1173,12 @@ mod tests {
         let mut frame = [9; 5];
         frame[0] = MAX_REGION_FUEL + 1;
         assert!(matches!(
-            capsule.execute(&mut frame),
+            capsule.execute(&mut frame, &mut buffers),
             Err(CapsuleError::RawInvoke(FixedProbeInvokeError::FuelLimit))
         ));
         assert_eq!(frame, [MAX_REGION_FUEL + 1, 9, 9, 9, 9]);
         frame[0] = MAX_REGION_FUEL;
-        assert_eq!(capsule.execute(&mut frame)?, 1);
+        assert_eq!(capsule.execute(&mut frame, &mut buffers)?, 1);
         assert_eq!(frame[1], 7);
 
         let activation_id = capsule.activation_receipt().activation_id;
@@ -736,9 +1222,10 @@ mod tests {
         );
         let capsule = activate(&plan)?;
         let mut frame = [3_000_002];
-        assert_eq!(capsule.execute(&mut frame)?, 9);
+        let mut data = Data::new(&mut Numbers(5));
+        assert_eq!(capsule.execute(&mut frame, &mut data.buffers())?, 9);
         assert_eq!(frame, [2]);
-        assert_eq!(agree(&capsule, &plan, &[7])?, 9);
+        assert_eq!(agree(&capsule, &plan, &[7], &mut data)?, 9);
         Ok(())
     }
 
@@ -785,7 +1272,8 @@ mod tests {
         );
         let capsule = activate(&plan)?;
         let frame: Vec<u64> = (0..=u64::from(count)).map(|slot| slot * 3 + 20).collect();
-        assert_eq!(agree(&capsule, &plan, &frame)?, 1);
+        let mut data = Data::new(&mut Numbers(6));
+        assert_eq!(agree(&capsule, &plan, &frame, &mut data)?, 1);
         Ok(())
     }
 }

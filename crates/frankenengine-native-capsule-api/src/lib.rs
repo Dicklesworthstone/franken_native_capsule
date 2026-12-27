@@ -229,8 +229,9 @@ pub enum TargetId {
 pub enum SignatureId {
     /// One unsigned 64-bit argument and one unsigned 64-bit result.
     U64ToU64,
-    /// A pointer to a frame of 64-bit slots and one unsigned 64-bit result.
-    FrameToU64,
+    /// A pointer to a frame of 64-bit slots, a pointer to a table of buffers,
+    /// and one unsigned 64-bit result.
+    FrameAndBuffersToU64,
 }
 
 /// The initial fixed, non-JavaScript compilation operations.

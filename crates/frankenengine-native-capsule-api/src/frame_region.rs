@@ -1,16 +1,18 @@
-//! Machine-free plans for native code over one block of 64-bit slots.
+//! Machine-free plans for native code over one block of 64-bit slots and a
+//! few buffers of numbers.
 //!
 //! A plan is a graph of basic blocks over typed variables. It has no
 //! JavaScript semantics: the engine expresses those with explicit guards.
-//! [`FrameRegionPlanV1::validate`] refuses every plan that could touch memory
-//! outside the frame, trap, or run without end. [`FrameRegionPlanV1::evaluate`]
-//! defines what a plan means; native code must agree with it.
+//! [`FrameRegionPlanV2::validate`] refuses every plan that could touch memory
+//! outside the frame, trap, or run without end; an access to a buffer checks
+//! its position each time. [`FrameRegionPlanV2::evaluate`] defines what a plan
+//! means; native code must agree with it.
 
 use crate::{ContractError, Hash32, TargetId};
 use serde::{Deserialize, Serialize};
 
-/// Schema of [`FrameRegionPlanV1`].
-pub const FRAME_REGION_SCHEMA_V1: u16 = 1;
+/// Schema of [`FrameRegionPlanV2`].
+pub const FRAME_REGION_SCHEMA_V2: u16 = 2;
 /// Most slots a frame can have.
 pub const MAX_FRAME_SLOTS: usize = 4_096;
 /// Most variables a plan can declare.
@@ -19,11 +21,21 @@ pub const MAX_REGION_VARIABLES: usize = 256;
 pub const MAX_REGION_BLOCKS: usize = 1_024;
 /// Most operations in all blocks of a plan together.
 pub const MAX_REGION_OPERATIONS: usize = 16_384;
+/// Most buffers a plan can use.
+pub const MAX_REGION_BUFFERS: usize = 16;
 /// Most fuel a run can start with, so that it ends within seconds.
 pub const MAX_REGION_FUEL: u64 = 1 << 30;
-/// The only NaN that a region writes to its frame from a floating-point
-/// variable. An integer variable copies any bits.
+/// The only NaN that a region writes to its frame, or as a binary64 to a
+/// buffer, from a floating-point variable. An integer variable copies any bits.
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+/// The only NaN that a region writes as a binary32.
+pub const CANONICAL_NAN_BITS_32: u32 = 0x7fc0_0000;
+
+/// Bytes of an entry in the table of buffers that native code gets: the
+/// address of the first byte, then the number of bytes, 64 bits each.
+pub const BUFFER_ENTRY_BYTES: usize = 16;
+/// Where the number of bytes lies in such an entry.
+pub const BUFFER_LENGTH_OFFSET: usize = 8;
 
 /// Index of a variable.
 pub type Var = u16;
@@ -31,6 +43,8 @@ pub type Var = u16;
 pub type BlockId = u16;
 /// Index of a 64-bit slot of the frame.
 pub type Slot = u16;
+/// Index of a buffer.
+pub type Buffer = u16;
 
 /// Type of a variable. Every variable holds zero at entry.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,6 +62,8 @@ pub enum IntOp {
     Add,
     /// Difference.
     Sub,
+    /// Product.
+    Mul,
     /// Bitwise and.
     And,
     /// Bitwise or.
@@ -73,6 +89,124 @@ pub enum FloatOp {
     Mul,
     /// Quotient.
     Div,
+}
+
+/// Floating-point operations on one number.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum FloatFunction {
+    /// Square root, rounded to nearest, ties to even.
+    SquareRoot,
+    /// The number without its sign.
+    Absolute,
+    /// The number with the other sign.
+    Negate,
+    /// Largest integer that is not above it.
+    Floor,
+    /// Smallest integer that is not below it.
+    Ceiling,
+    /// Integer part.
+    Truncate,
+    /// Nearest integer, the even one of two.
+    Nearest,
+}
+
+/// How a number lies in a buffer, in the order of bytes of the target.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Element {
+    /// Signed 8-bit integer.
+    Int8,
+    /// Unsigned 8-bit integer.
+    Uint8,
+    /// Signed 16-bit integer.
+    Int16,
+    /// Unsigned 16-bit integer.
+    Uint16,
+    /// Signed 32-bit integer.
+    Int32,
+    /// Unsigned 32-bit integer.
+    Uint32,
+    /// IEEE-754 binary32.
+    Float32,
+    /// IEEE-754 binary64.
+    Float64,
+}
+
+impl Element {
+    /// Returns the number of its bytes.
+    #[must_use]
+    pub const fn width(self) -> u8 {
+        match self {
+            Self::Int8 | Self::Uint8 => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+
+    /// Returns the type of a variable that holds one.
+    #[must_use]
+    pub const fn kind(self) -> VarKind {
+        match self {
+            Self::Float32 | Self::Float64 => VarKind::Float,
+            _ => VarKind::Int,
+        }
+    }
+}
+
+/// Numbers that a run can read and write in place.
+#[derive(Debug)]
+pub enum RegionBuffer<'a> {
+    /// Bytes.
+    Bytes(&'a mut [u8]),
+    /// Signed 32-bit integers.
+    Ints(&'a mut [i32]),
+    /// Binary64 numbers.
+    Floats(&'a mut [f64]),
+}
+
+impl RegionBuffer<'_> {
+    /// Returns the number of its bytes.
+    #[must_use]
+    pub fn byte_length(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Ints(numbers) => size_of_val(&**numbers),
+            Self::Floats(numbers) => size_of_val(&**numbers),
+        }
+    }
+
+    fn byte(&self, position: usize) -> u8 {
+        match self {
+            Self::Bytes(bytes) => bytes[position],
+            Self::Ints(numbers) => numbers[position / 4].to_le_bytes()[position % 4],
+            Self::Floats(numbers) => numbers[position / 8].to_le_bytes()[position % 8],
+        }
+    }
+
+    fn set_byte(&mut self, position: usize, byte: u8) {
+        match self {
+            Self::Bytes(bytes) => bytes[position] = byte,
+            Self::Ints(numbers) => {
+                let number = &mut numbers[position / 4];
+                let mut bytes = number.to_le_bytes();
+                bytes[position % 4] = byte;
+                *number = i32::from_le_bytes(bytes);
+            }
+            Self::Floats(numbers) => {
+                let number = &mut numbers[position / 8];
+                let mut bytes = number.to_le_bytes();
+                bytes[position % 8] = byte;
+                *number = f64::from_le_bytes(bytes);
+            }
+        }
+    }
+
+    /// Where an element at `position` lies, if all its bytes are here.
+    fn place(&self, position: i64, element: Element) -> Option<std::ops::Range<usize>> {
+        let start = usize::try_from(position).ok()?;
+        let end = start.checked_add(usize::from(element.width()))?;
+        (end <= self.byte_length()).then_some(start..end)
+    }
 }
 
 /// Comparisons: signed for integers. With a NaN, only `NotEqual` holds.
@@ -207,6 +341,15 @@ pub enum RegionOp {
         /// Integer variable to read.
         src: Var,
     },
+    /// Floating-point operation on one number.
+    FloatUnary {
+        /// Operation.
+        function: FloatFunction,
+        /// Floating-point variable to write.
+        dst: Var,
+        /// Floating-point variable to read.
+        src: Var,
+    },
     /// Integer part, clamped to the 64-bit range; 0 for a NaN.
     FloatToInt {
         /// Integer variable to write.
@@ -240,6 +383,35 @@ pub enum RegionOp {
         low: i64,
         /// Largest value that stays; not below `low`.
         high: i64,
+        /// Block to continue in otherwise.
+        exit: BlockId,
+    },
+    /// Reads a number from a buffer: an integer extended to 64 bits, or a
+    /// binary32 as the same binary64. Exits unless all its bytes are there.
+    LoadElement {
+        /// Variable to write, of the type of the element.
+        dst: Var,
+        /// Buffer to read.
+        buffer: Buffer,
+        /// How the number lies there.
+        element: Element,
+        /// Integer variable with the position of its first byte.
+        position: Var,
+        /// Block to continue in otherwise.
+        exit: BlockId,
+    },
+    /// Writes a number to a buffer: the low bits of an integer, or the nearest
+    /// binary32. A NaN is written as [`CANONICAL_NAN_BITS`] or
+    /// [`CANONICAL_NAN_BITS_32`]. Exits unless all its bytes have a place.
+    StoreElement {
+        /// Buffer to write.
+        buffer: Buffer,
+        /// How the number is to lie there.
+        element: Element,
+        /// Integer variable with the position of its first byte.
+        position: Var,
+        /// Variable to read, of the type of the element.
+        src: Var,
         /// Block to continue in otherwise.
         exit: BlockId,
     },
@@ -281,8 +453,8 @@ pub struct RegionBlock {
 
 /// A machine-free plan for one native function over a frame of slots.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct FrameRegionPlanV1 {
-    /// Must equal [`FRAME_REGION_SCHEMA_V1`].
+pub struct FrameRegionPlanV2 {
+    /// Must equal [`FRAME_REGION_SCHEMA_V2`].
     pub schema_version: u16,
     /// Target the plan is compiled for.
     pub target: TargetId,
@@ -291,6 +463,8 @@ pub struct FrameRegionPlanV1 {
     /// Slot with the fuel: an unsigned number up to [`MAX_REGION_FUEL`],
     /// updated at every exit.
     pub fuel_slot: Slot,
+    /// Number of buffers. The caller passes exactly this many.
+    pub buffers: u16,
     /// Types of the variables.
     pub variables: Vec<VarKind>,
     /// Blocks; the first one is the entry.
@@ -311,20 +485,22 @@ impl RegionOp {
             | Self::RemOrExit { exit, .. }
             | Self::ExitIf { exit, .. }
             | Self::ExitOutside { exit, .. }
+            | Self::LoadElement { exit, .. }
+            | Self::StoreElement { exit, .. }
             | Self::SpendFuel { exit, .. } => Some(exit),
             _ => None,
         }
     }
 }
 
-impl FrameRegionPlanV1 {
+impl FrameRegionPlanV2 {
     /// Checks every bound and type, and that every loop spends fuel.
     ///
     /// # Errors
     ///
     /// Returns a typed contract error that names the first violated rule.
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.schema_version != FRAME_REGION_SCHEMA_V1 {
+        if self.schema_version != FRAME_REGION_SCHEMA_V2 {
             return Err(ContractError::UnsupportedSchema(self.schema_version));
         }
         if self.slots == 0 || usize::from(self.slots) > MAX_FRAME_SLOTS {
@@ -332,6 +508,9 @@ impl FrameRegionPlanV1 {
         }
         if self.fuel_slot >= self.slots {
             return Err(invalid("fuel slot is outside the frame"));
+        }
+        if usize::from(self.buffers) > MAX_REGION_BUFFERS {
+            return Err(invalid("too many buffers"));
         }
         if self.variables.len() > MAX_REGION_VARIABLES {
             return Err(invalid("too many variables"));
@@ -438,6 +617,30 @@ impl FrameRegionPlanV1 {
                 self.check_kind(lhs, Float)?;
                 self.check_kind(rhs, Float)
             }
+            RegionOp::FloatUnary { dst, src, .. } => {
+                self.check_kind(dst, Float)?;
+                self.check_kind(src, Float)
+            }
+            RegionOp::LoadElement {
+                dst: var,
+                buffer,
+                element,
+                position,
+                ..
+            }
+            | RegionOp::StoreElement {
+                src: var,
+                buffer,
+                element,
+                position,
+                ..
+            } => {
+                if buffer >= self.buffers {
+                    return Err(invalid("buffer is not declared"));
+                }
+                self.check_kind(position, Int)?;
+                self.check_kind(var, element.kind())
+            }
             RegionOp::IntToFloat { dst, src } => {
                 self.check_kind(dst, Float)?;
                 self.check_kind(src, Int)
@@ -515,10 +718,18 @@ impl FrameRegionPlanV1 {
     /// # Errors
     ///
     /// Returns a typed contract error if the plan is invalid, the frame does
-    /// not have exactly the plan's number of slots, or its fuel is above
-    /// [`MAX_REGION_FUEL`].
-    pub fn evaluate(&self, frame: &mut [u64]) -> Result<u16, ContractError> {
+    /// not have exactly the plan's number of slots, its fuel is above
+    /// [`MAX_REGION_FUEL`], or there are not exactly as many buffers as it
+    /// declares.
+    pub fn evaluate(
+        &self,
+        frame: &mut [u64],
+        buffers: &mut [RegionBuffer<'_>],
+    ) -> Result<u16, ContractError> {
         self.validate()?;
+        if buffers.len() != usize::from(self.buffers) {
+            return Err(invalid("wrong number of buffers"));
+        }
         if frame.len() != usize::from(self.slots) {
             return Err(invalid("frame has the wrong number of slots"));
         }
@@ -530,6 +741,7 @@ impl FrameRegionPlanV1 {
             vars: vec![0; self.variables.len()],
             fuel: frame[usize::from(self.fuel_slot)],
             frame,
+            buffers,
         };
         let mut block = 0_usize;
         loop {
@@ -566,6 +778,7 @@ fn int_result(op: IntOp, a: i64, b: i64) -> i64 {
     match op {
         IntOp::Add => a.wrapping_add(b),
         IntOp::Sub => a.wrapping_sub(b),
+        IntOp::Mul => a.wrapping_mul(b),
         IntOp::And => a & b,
         IntOp::Or => a | b,
         IntOp::Xor => a ^ b,
@@ -584,15 +797,58 @@ fn float_result(op: FloatOp, a: f64, b: f64) -> f64 {
     }
 }
 
-/// State of [`FrameRegionPlanV1::evaluate`]. Variables are kept as bits.
-struct Evaluation<'a> {
-    plan: &'a FrameRegionPlanV1,
+fn unary_result(function: FloatFunction, a: f64) -> f64 {
+    match function {
+        FloatFunction::SquareRoot => a.sqrt(),
+        FloatFunction::Absolute => a.abs(),
+        FloatFunction::Negate => -a,
+        FloatFunction::Floor => a.floor(),
+        FloatFunction::Ceiling => a.ceil(),
+        FloatFunction::Truncate => a.trunc(),
+        FloatFunction::Nearest => a.round_ties_even(),
+    }
+}
+
+/// The bits of a variable for an element with these bytes, the lowest first.
+fn element_bits(element: Element, bytes: [u8; 8]) -> u64 {
+    let [a, b, c, d, ..] = bytes;
+    let int = |value: i64| value.cast_unsigned();
+    match element {
+        Element::Int8 => int(i64::from(i8::from_le_bytes([a]))),
+        Element::Uint8 => u64::from(a),
+        Element::Int16 => int(i64::from(i16::from_le_bytes([a, b]))),
+        Element::Uint16 => u64::from(u16::from_le_bytes([a, b])),
+        Element::Int32 => int(i64::from(i32::from_le_bytes([a, b, c, d]))),
+        Element::Uint32 => u64::from(u32::from_le_bytes([a, b, c, d])),
+        Element::Float32 => f64::from(f32::from_le_bytes([a, b, c, d])).to_bits(),
+        Element::Float64 => u64::from_le_bytes(bytes),
+    }
+}
+
+/// The bytes of an element for the bits of a variable, the lowest first. An
+/// integer has more of them than it needs.
+fn element_bytes(element: Element, bits: u64) -> [u8; 8] {
+    let value = f64::from_bits(bits);
+    match element {
+        Element::Float32 if value.is_nan() => u64::from(CANONICAL_NAN_BITS_32),
+        #[expect(clippy::cast_possible_truncation, reason = "rounding is the operation")]
+        Element::Float32 => u64::from((value as f32).to_bits()),
+        Element::Float64 if value.is_nan() => CANONICAL_NAN_BITS,
+        _ => bits,
+    }
+    .to_le_bytes()
+}
+
+/// State of [`FrameRegionPlanV2::evaluate`]. Variables are kept as bits.
+struct Evaluation<'a, 'b> {
+    plan: &'a FrameRegionPlanV2,
     vars: Vec<u64>,
     fuel: u64,
     frame: &'a mut [u64],
+    buffers: &'a mut [RegionBuffer<'b>],
 }
 
-impl Evaluation<'_> {
+impl Evaluation<'_, '_> {
     fn int(&self, var: Var) -> i64 {
         self.vars[usize::from(var)].cast_signed()
     }
@@ -626,6 +882,9 @@ impl Evaluation<'_> {
 
     /// Runs one operation. Returns the block of the exit it took, if any.
     fn step(&mut self, op: &RegionOp) -> Option<BlockId> {
+        if op.exit().is_some() {
+            return self.guarded_step(op);
+        }
         match *op {
             RegionOp::IntConst { dst, value } => self.set_int(dst, value),
             RegionOp::FloatConst { dst, bits } => self.vars[usize::from(dst)] = bits,
@@ -647,6 +906,42 @@ impl Evaluation<'_> {
             RegionOp::Int { op, dst, lhs, rhs } => {
                 self.set_int(dst, int_result(op, self.int(lhs), self.int(rhs)));
             }
+            RegionOp::SignExtend32 { dst, src } => {
+                self.set_int(dst, self.int(src) << 32 >> 32);
+            }
+            RegionOp::ZeroExtend32 { dst, src } => {
+                self.set_int(dst, self.int(src) & 0xffff_ffff);
+            }
+            RegionOp::Float { op, dst, lhs, rhs } => {
+                self.set_float(dst, float_result(op, self.float(lhs), self.float(rhs)));
+            }
+            RegionOp::FloatUnary { function, dst, src } => {
+                self.set_float(dst, unary_result(function, self.float(src)));
+            }
+            #[expect(clippy::cast_precision_loss, reason = "rounding is the operation")]
+            RegionOp::IntToFloat { dst, src } => self.set_float(dst, self.int(src) as f64),
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "truncating and clamping is the operation"
+            )]
+            RegionOp::FloatToInt { dst, src } => self.set_int(dst, self.float(src) as i64),
+            RegionOp::Compare {
+                cond,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let holds = self.compare(cond, lhs, rhs);
+                self.set_int(dst, i64::from(holds));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// The same for an operation that has an exit.
+    fn guarded_step(&mut self, op: &RegionOp) -> Option<BlockId> {
+        match *op {
             RegionOp::MulOrExit {
                 dst,
                 lhs,
@@ -674,30 +969,39 @@ impl Evaluation<'_> {
                 0 | -1 => return Some(exit),
                 divisor => self.set_int(dst, self.int(lhs) % divisor),
             },
-            RegionOp::SignExtend32 { dst, src } => {
-                self.set_int(dst, self.int(src) << 32 >> 32);
-            }
-            RegionOp::ZeroExtend32 { dst, src } => {
-                self.set_int(dst, self.int(src) & 0xffff_ffff);
-            }
-            RegionOp::Float { op, dst, lhs, rhs } => {
-                self.set_float(dst, float_result(op, self.float(lhs), self.float(rhs)));
-            }
-            #[expect(clippy::cast_precision_loss, reason = "rounding is the operation")]
-            RegionOp::IntToFloat { dst, src } => self.set_float(dst, self.int(src) as f64),
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "truncating and clamping is the operation"
-            )]
-            RegionOp::FloatToInt { dst, src } => self.set_int(dst, self.float(src) as i64),
-            RegionOp::Compare {
-                cond,
+            RegionOp::LoadElement {
                 dst,
-                lhs,
-                rhs,
+                buffer,
+                element,
+                position,
+                exit,
             } => {
-                let holds = self.compare(cond, lhs, rhs);
-                self.set_int(dst, i64::from(holds));
+                let buffer = &self.buffers[usize::from(buffer)];
+                let Some(place) = buffer.place(self.int(position), element) else {
+                    return Some(exit);
+                };
+                let mut bytes = [0; 8];
+                for (byte, position) in bytes.iter_mut().zip(place) {
+                    *byte = buffer.byte(position);
+                }
+                self.vars[usize::from(dst)] = element_bits(element, bytes);
+            }
+            RegionOp::StoreElement {
+                buffer,
+                element,
+                position,
+                src,
+                exit,
+            } => {
+                let bytes = element_bytes(element, self.vars[usize::from(src)]);
+                let position = self.int(position);
+                let buffer = &mut self.buffers[usize::from(buffer)];
+                let Some(place) = buffer.place(position, element) else {
+                    return Some(exit);
+                };
+                for (byte, position) in bytes.into_iter().zip(place) {
+                    buffer.set_byte(position, byte);
+                }
             }
             RegionOp::ExitIf { cond, exit } => {
                 if self.int(cond) != 0 {
@@ -720,6 +1024,7 @@ impl Evaluation<'_> {
                     None => return Some(exit),
                 }
             }
+            _ => {}
         }
         None
     }
@@ -735,12 +1040,13 @@ mod tests {
         RegionBlock { ops, end }
     }
 
-    fn plan(variables: Vec<VarKind>, blocks: Vec<RegionBlock>) -> FrameRegionPlanV1 {
-        FrameRegionPlanV1 {
-            schema_version: FRAME_REGION_SCHEMA_V1,
+    fn plan(variables: Vec<VarKind>, blocks: Vec<RegionBlock>) -> FrameRegionPlanV2 {
+        FrameRegionPlanV2 {
+            schema_version: FRAME_REGION_SCHEMA_V2,
             target: TargetId::LinuxX86_64V3,
             slots: 4,
             fuel_slot: FUEL,
+            buffers: 1,
             variables,
             blocks,
         }
@@ -748,7 +1054,7 @@ mod tests {
 
     /// `sum = 0; for (i = 0; i < frame[1]; i++) sum += i; frame[2] = sum`,
     /// two units of fuel a round; exit 7 when done, 9 without fuel.
-    fn sum_loop() -> FrameRegionPlanV1 {
+    fn sum_loop() -> FrameRegionPlanV2 {
         use VarKind::Int;
         plan(
             vec![Int; 5],
@@ -803,7 +1109,7 @@ mod tests {
         )
     }
 
-    fn refusal(plan: &FrameRegionPlanV1) -> Option<&'static str> {
+    fn refusal(plan: &FrameRegionPlanV2) -> Option<&'static str> {
         match plan.validate() {
             Err(ContractError::InvalidPlan(reason)) => Some(reason),
             _ => None,
@@ -814,14 +1120,98 @@ mod tests {
     fn a_loop_ends_by_its_condition_or_without_fuel() -> Result<(), ContractError> {
         let plan = sum_loop();
         let mut frame = [1_000, 10, 0, 5];
-        assert_eq!(plan.evaluate(&mut frame)?, 7);
+        let buffers = &mut [RegionBuffer::Bytes(&mut [])];
+        assert_eq!(plan.evaluate(&mut frame, buffers)?, 7);
         assert_eq!(frame, [980, 10, 45, 5]);
         // Three rounds are paid for; the fourth finds one unit, which stays.
         let mut frame = [7, 10, 0, 5];
-        assert_eq!(plan.evaluate(&mut frame)?, 9);
+        assert_eq!(plan.evaluate(&mut frame, buffers)?, 9);
         assert_eq!(frame, [1, 10, 3, 5]);
-        assert!(plan.evaluate(&mut [0; 3]).is_err());
+        assert!(plan.evaluate(&mut [0; 3], buffers).is_err());
+        assert!(plan.evaluate(&mut frame, &mut []).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn elements_have_the_bytes_of_their_kind() -> Result<(), ContractError> {
+        // Reads an element at frame[1] and writes it at frame[2], which leaves
+        // its bits in frame[3].
+        let copy = |element: Element| {
+            let mut plan = plan(
+                vec![VarKind::Int, VarKind::Int, element.kind()],
+                vec![
+                    block(
+                        vec![
+                            RegionOp::LoadSlot { dst: 0, slot: 1 },
+                            RegionOp::LoadSlot { dst: 1, slot: 2 },
+                            RegionOp::LoadElement {
+                                dst: 2,
+                                buffer: 0,
+                                element,
+                                position: 0,
+                                exit: 1,
+                            },
+                            RegionOp::StoreElement {
+                                buffer: 1,
+                                element,
+                                position: 1,
+                                src: 2,
+                                exit: 1,
+                            },
+                            RegionOp::StoreSlot { slot: 3, src: 2 },
+                        ],
+                        Terminator::Exit(0),
+                    ),
+                    block(Vec::new(), Terminator::Exit(1)),
+                ],
+            );
+            plan.buffers = 2;
+            plan
+        };
+        let source = [0x80, 0xff, 0x01, 0xc0, 0, 0, 0, 0, 0, 0, 0x04, 0x40];
+        for (element, from, bits) in [
+            (Element::Int8, 0, -128_i64),
+            (Element::Uint8, 0, 128),
+            (Element::Int16, 0, -128),
+            (Element::Uint16, 0, 0xff80),
+            (Element::Int32, 0, i64::from(0xc001_ff80_u32.cast_signed())),
+            (Element::Uint32, 0, 0xc001_ff80),
+            (Element::Float32, 8, 2.0625_f64.to_bits().cast_signed()),
+            (Element::Float64, 4, 2.5_f64.to_bits().cast_signed()),
+        ] {
+            let width = usize::from(element.width());
+            let mut bytes = source;
+            let mut target = [9_u8; 11];
+            let mut frame = [0, from, 2, 0];
+            let mut buffers = [
+                RegionBuffer::Bytes(&mut bytes),
+                RegionBuffer::Bytes(&mut target),
+            ];
+            assert_eq!(copy(element).evaluate(&mut frame, &mut buffers)?, 0);
+            assert_eq!(frame[3], bits.cast_unsigned(), "{element:?}");
+            let from = usize::try_from(from).unwrap_or(0);
+            assert_eq!(target[2..2 + width], source[from..from + width]);
+            assert_eq!(
+                [&target[..2], &target[2 + width..]].concat(),
+                vec![9; 11 - width]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numbers_are_buffers_of_their_bytes() {
+        let (mut ints, mut floats) = ([1, -2], [1.5, f64::NAN]);
+        let mut buffers = [
+            RegionBuffer::Ints(&mut ints),
+            RegionBuffer::Floats(&mut floats),
+        ];
+        assert_eq!(buffers.each_ref().map(RegionBuffer::byte_length), [8, 16]);
+        assert_eq!([4, 5].map(|byte| buffers[0].byte(byte)), [0xfe, 0xff]);
+        assert_eq!([5, 6, 7].map(|byte| buffers[1].byte(byte)), [0, 0xf8, 0x3f]);
+        buffers[0].set_byte(1, 1);
+        buffers[1].set_byte(6, 0xf0);
+        assert_eq!((ints, floats[0]), ([257, -2], 1.0));
     }
 
     #[test]
@@ -837,6 +1227,29 @@ mod tests {
             .insert(0, RegionOp::ExitIf { cond: 4, exit: 1 });
         assert_eq!(refusal(&early), Some("a loop spends no fuel"));
 
+        // Nor does fuel behind an element that is outside.
+        let (buffer, element, position) = (0, Element::Int8, 0);
+        for op in [
+            RegionOp::LoadElement {
+                dst: 4,
+                buffer,
+                element,
+                position,
+                exit: 1,
+            },
+            RegionOp::StoreElement {
+                buffer,
+                element,
+                position,
+                src: 4,
+                exit: 1,
+            },
+        ] {
+            let mut outside = sum_loop();
+            outside.blocks[2].ops.insert(0, op);
+            assert_eq!(refusal(&outside), Some("a loop spends no fuel"));
+        }
+
         // Nor may the fuel step itself lead back into the loop.
         let mut itself = sum_loop();
         itself.blocks[2].ops[0] = RegionOp::SpendFuel { amount: 2, exit: 1 };
@@ -848,6 +1261,64 @@ mod tests {
             refusal(&nothing),
             Some("a fuel step must take at least one unit")
         );
+    }
+
+    #[test]
+    fn buffers_and_the_types_of_elements_are_checked() {
+        use VarKind::{Float, Int};
+        for (op, reason) in [
+            (
+                RegionOp::LoadElement {
+                    dst: 0,
+                    buffer: 1,
+                    element: Element::Int8,
+                    position: 0,
+                    exit: 0,
+                },
+                "buffer is not declared",
+            ),
+            (
+                RegionOp::LoadElement {
+                    dst: 0,
+                    buffer: 0,
+                    element: Element::Float32,
+                    position: 0,
+                    exit: 0,
+                },
+                "variable has the wrong type",
+            ),
+            (
+                RegionOp::StoreElement {
+                    buffer: 0,
+                    element: Element::Uint8,
+                    position: 1,
+                    src: 0,
+                    exit: 0,
+                },
+                "variable has the wrong type",
+            ),
+            (
+                RegionOp::StoreElement {
+                    buffer: 0,
+                    element: Element::Uint8,
+                    position: 0,
+                    src: 0,
+                    exit: 1,
+                },
+                "block does not exist",
+            ),
+            (
+                RegionOp::FloatUnary {
+                    function: FloatFunction::Floor,
+                    dst: 0,
+                    src: 1,
+                },
+                "variable has the wrong type",
+            ),
+        ] {
+            let plan = plan(vec![Int, Float], vec![block(vec![op], Terminator::Exit(0))]);
+            assert_eq!(refusal(&plan), Some(reason), "{op:?}");
+        }
     }
 
     #[test]
@@ -914,11 +1385,15 @@ mod tests {
         outside.fuel_slot = 0;
         outside.blocks[0].end = Terminator::Jump(1);
         assert_eq!(refusal(&outside), Some("block does not exist"));
-        outside.schema_version = 2;
-        assert!(matches!(
-            outside.validate(),
-            Err(ContractError::UnsupportedSchema(2))
-        ));
+        outside.buffers = 17;
+        assert_eq!(refusal(&outside), Some("too many buffers"));
+        for other in [FRAME_REGION_SCHEMA_V2 - 1, FRAME_REGION_SCHEMA_V2 + 1] {
+            outside.schema_version = other;
+            assert!(matches!(
+                outside.validate(),
+                Err(ContractError::UnsupportedSchema(found)) if found == other
+            ));
+        }
     }
 
     #[test]

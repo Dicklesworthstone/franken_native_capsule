@@ -151,7 +151,7 @@ pub(crate) fn validate_frame_region(
     };
     if entrypoint.name != FRAME_REGION_ENTRYPOINT
         || entrypoint.code_offset != 0
-        || entrypoint.signature != SignatureId::FrameToU64
+        || entrypoint.signature != SignatureId::FrameAndBuffersToU64
     {
         return Err(ValidationError::InvalidFrameRegion(
             "entrypoint contract mismatch",

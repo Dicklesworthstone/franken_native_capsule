@@ -48,14 +48,17 @@ Linux x86-64-v3 path:
 
 The opt-in `embedded-frame-regions` feature adds a second path with the same
 lifecycle. A frame-region plan is a graph of basic blocks over integer and
-floating-point variables and the 64-bit slots of one frame. The API crate
-validates it and defines its meaning with an evaluator; the worker lowers it;
-the runtime runs it on a caller's `&mut [u64]` that has exactly the plan's
-slots and at most `MAX_REGION_FUEL` fuel. Every loop spends fuel, so every run
-ends. A plan reads and writes nothing but its frame, calls nothing and has no
-JavaScript semantics. Tests compare native code with the evaluator on edge
-values and random plans; run them with `cargo test --all-features`, on a host
-with x86-64-v3 (elsewhere they pass without running native code).
+floating-point variables, the 64-bit slots of one frame, and up to 16 buffers
+of bytes, `i32` or `f64` numbers. The API crate validates it and defines its
+meaning with an evaluator; the worker lowers it; the runtime runs it on a
+caller's `&mut [u64]` that has exactly the plan's slots and at most
+`MAX_REGION_FUEL` fuel, and on as many exclusively borrowed buffers as the plan
+declares. Every loop spends fuel, so every run ends. Every access to a buffer
+checks that the whole element is inside. A plan reads and writes nothing but its
+frame and its buffers, calls nothing and has no JavaScript semantics. Tests
+compare native code with the evaluator on edge values and random plans; run them
+with `cargo test --all-features`, on a host with x86-64-v3 (elsewhere they pass
+without running native code).
 
 Both features are off by default, so the ordinary runtime dependency graph does
 not include the compiler worker or Cranelift. It is not an IPC worker, issuer
